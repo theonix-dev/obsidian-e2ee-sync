@@ -221,7 +221,7 @@ export default class E2eeSyncPlugin extends Plugin {
   }
 
   get effectiveApiToken(): string {
-    return this.resolveSecret(this.settings.apiToken);
+    return this.resolveSecret(this.settings.apiToken).trim();
   }
 
   /** The password in force right now: persisted value or the session value. */

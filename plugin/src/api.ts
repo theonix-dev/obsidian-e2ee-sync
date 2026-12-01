@@ -48,10 +48,12 @@ export interface IndexResult {
 
 export class SyncApi {
   private readonly baseUrl: string;
+  private readonly token: string;
   private readonly timeoutMs: number;
 
-  constructor(baseUrl: string, private readonly token: string, options: ApiOptions = {}) {
+  constructor(baseUrl: string, token: string, options: ApiOptions = {}) {
     this.baseUrl = baseUrl.trim().replace(/\/+$/, '');
+    this.token = token.trim();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.assertTransportSecurity(this.baseUrl);
   }

@@ -47,9 +47,9 @@ var ApiError = class extends Error {
 };
 var SyncApi = class {
   constructor(baseUrl, token, options = {}) {
-    this.token = token;
     var _a;
     this.baseUrl = baseUrl.trim().replace(/\/+$/, "");
+    this.token = token.trim();
     this.timeoutMs = (_a = options.timeoutMs) != null ? _a : DEFAULT_TIMEOUT_MS;
     this.assertTransportSecurity(this.baseUrl);
   }
@@ -2982,6 +2982,11 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
       await plugin.saveSettings();
       return;
     }
+    if (key === "apiToken") {
+      plugin.settings.apiToken = String(value != null ? value : "").trim();
+      await plugin.saveSettings();
+      return;
+    }
     plugin.settings[key] = value;
     await plugin.saveSettings();
     if (key === "autoSyncMinutes") {
@@ -3208,7 +3213,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     return (_b = (_a = this.app.secretStorage) == null ? void 0 : _a.getSecret(val)) != null ? _b : val;
   }
   get effectiveApiToken() {
-    return this.resolveSecret(this.settings.apiToken);
+    return this.resolveSecret(this.settings.apiToken).trim();
   }
   /** The password in force right now: persisted value or the session value. */
   get effectivePassword() {

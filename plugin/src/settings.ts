@@ -262,6 +262,12 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
       return;
     }
 
+    if (key === 'apiToken') {
+      plugin.settings.apiToken = String(value ?? '').trim();
+      await plugin.saveSettings();
+      return;
+    }
+
     (plugin.settings as unknown as Record<string, unknown>)[key] = value;
     await plugin.saveSettings();
     if (key === 'autoSyncMinutes') {
