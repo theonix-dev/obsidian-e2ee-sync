@@ -2805,16 +2805,18 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
             name: "API token",
             desc: "Bearer token configured on the server (AUTH_TOKEN).",
             control: {
-              type: "secret",
-              key: "apiToken"
+              type: "text",
+              key: "apiToken",
+              placeholder: "Paste API token"
             }
           },
           {
             name: "E2EE password",
             desc: "Derives the encryption key (PBKDF2, 210 000 iterations). Never sent to the server. All devices syncing this vault must use the same password \u2014 changing it starts a streamed key rotation (every file is re-encrypted and re-uploaded; other devices are prompted for the new password).",
             control: {
-              type: "secret",
-              key: "encryptionPassword"
+              type: "text",
+              key: "encryptionPassword",
+              placeholder: "Enter E2EE password"
             }
           },
           {
@@ -2936,6 +2938,15 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
         ]
       }
     ];
+  }
+  display() {
+    super.display();
+    const maskedPlaceholders = /* @__PURE__ */ new Set(["Paste API token", "Enter E2EE password"]);
+    this.containerEl.querySelectorAll("input").forEach((input) => {
+      if (maskedPlaceholders.has(input.placeholder)) {
+        input.type = "password";
+      }
+    });
   }
   getControlValue(key) {
     const dot = key.indexOf(".");

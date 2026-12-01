@@ -45,8 +45,9 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
             name: 'API token',
             desc: 'Bearer token configured on the server (AUTH_TOKEN).',
             control: {
-              type: 'secret',
+              type: 'text',
               key: 'apiToken',
+              placeholder: 'Paste API token',
             },
           },
           {
@@ -56,8 +57,9 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
               'syncing this vault must use the same password — changing it starts a streamed key rotation ' +
               '(every file is re-encrypted and re-uploaded; other devices are prompted for the new password).',
             control: {
-              type: 'secret',
+              type: 'text',
               key: 'encryptionPassword',
+              placeholder: 'Enter E2EE password',
             },
           },
           {
@@ -206,6 +208,16 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
         ],
       },
     ];
+  }
+
+  display(): void {
+    super.display();
+    const maskedPlaceholders = new Set(['Paste API token', 'Enter E2EE password']);
+    this.containerEl.querySelectorAll('input').forEach((input) => {
+      if (maskedPlaceholders.has(input.placeholder)) {
+        input.type = 'password';
+      }
+    });
   }
 
   getControlValue(key: string): unknown {
