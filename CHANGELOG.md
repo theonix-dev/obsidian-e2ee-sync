@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.6] — 2026-12-01
+
+### Fixed
+
+- **Direct masked inputs for API token & E2EE password.** Replaced
+  `SecretStorage` (`type: 'secret'`) controls with masked text inputs so
+  tokens and passwords are entered directly without Keychain ID/secret
+  mismatch across desktop and mobile devices (while still resolving legacy
+  `SecretStorage` references if present).
+- **Trim API token whitespace.** Automatically trims leading/trailing
+  whitespace and newlines from `apiToken` on save, resolution, and in
+  `SyncApi`, preventing accidental `401 Unauthorized` errors on mobile paste.
+
 ## [0.3.5] — 2026-11-08
 
 Roadmap Section B (improvements register) — see `docs/ROADMAP.md`. Developed
