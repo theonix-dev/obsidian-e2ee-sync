@@ -116,14 +116,16 @@ export class SyncApi {
         requestUrl(params),
         new Promise<never>((_, reject) =>
           window.setTimeout(
-            () =>
+            () => {
+              const seconds = Math.max(1, Math.round(this.timeoutMs / 1000));
               reject(
                 new ApiError(
-                  `Request timed out after ${this.timeoutMs} ms: ${method} ${url}`,
+                  `Request timed out after ${seconds}s — check your server URL and internet connection.`,
                   0,
                   true,
                 ),
-              ),
+              );
+            },
             this.timeoutMs,
           ),
         ),
@@ -131,8 +133,9 @@ export class SyncApi {
     } catch (error) {
       if (error instanceof ApiError) throw error;
       // requestUrl still rejects on network-level failures (offline, DNS, TLS…).
+      const cause = error instanceof Error ? error.message : String(error);
       throw new ApiError(
-        `Network error: ${method} ${url} — ${error instanceof Error ? error.message : String(error)}`,
+        `Cannot reach sync server (${cause}) — check your internet connection and server URL.`,
         -1,
         true,
       );
@@ -142,16 +145,34 @@ export class SyncApi {
     if ((response.status < 200 || response.status >= 300) && response.status !== 304) {
       let detail = '';
       try {
-        detail = (response.text ?? '').slice(0, MAX_ERROR_BODY_CHARS);
+        detail = (response.text ?? '').slice(0, MAX_ERROR_BODY_CHARS).trim();
       } catch {
         detail = '';
       }
-      throw new ApiError(
-        `HTTP ${response.status} on ${method} ${url}${detail ? ` — ${detail}` : ''}`,
-        response.status,
-      );
+      throw new ApiError(this.formatHttpError(response.status, method, detail), response.status);
     }
     return response;
+  }
+
+  /** Map HTTP status codes to human-readable causes with actionable next steps. */
+  private formatHttpError(status: number, method: string, detail: string): string {
+    const suffix = detail ? ` (${detail})` : '';
+    if (status === 401 || status === 403) {
+      return `Authentication rejected (${status}) — verify your API token in settings.${suffix}`;
+    }
+    if (status === 404) {
+      return `Server endpoint not found (404) — check your server URL in settings.${suffix}`;
+    }
+    if (status === 413) {
+      return `Upload rejected as too large (413) — file exceeds server limit.${suffix}`;
+    }
+    if (status === 429) {
+      return `Too many requests (429) — wait a moment and try again.${suffix}`;
+    }
+    if (status >= 500) {
+      return `Sync server error (${status}) — check the server status or logs.${suffix}`;
+    }
+    return `Unexpected server response (${status} on ${method})${suffix}.`;
   }
 
   private parseJson<T>(response: RequestUrlResponse): T {

@@ -36,3 +36,8 @@
   font-size: var(--font-ui-smaller);
   white-space: pre-line;
 }
+
+.e2ee-btn-loading {
+  opacity: 0.7;
+  cursor: progress;
+}

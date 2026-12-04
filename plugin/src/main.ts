@@ -11,7 +11,7 @@
 import { Modal, Notice, Plugin, TFile, setIcon } from 'obsidian';
 import type { App } from 'obsidian';
 import { SyncEngine, canonicalPath } from './syncEngine';
-import type { ConflictResolution } from './syncEngine';
+import type { ConflictResolution, SyncSummary } from './syncEngine';
 import { currentConnectionInfo, isAutoSyncAllowed } from './connection';
 import { E2eeSyncSettingTab } from './settings';
 import { DEFAULT_CONFIG_SYNC, DEFAULT_SETTINGS } from './types';
@@ -60,18 +60,20 @@ function confirmDialog(app: App, title: string, body: string, confirmText: strin
 
 /** One-shot password prompt for session-only password mode. */
 class PasswordPromptModal extends Modal {
+  private settled = false;
+
   constructor(app: App, private readonly onSubmit: (password: string | null) => void) {
     super(app);
   }
 
+  private settle(value: string | null): void {
+    if (!this.settled) {
+      this.settled = true;
+      this.onSubmit(value);
+    }
+  }
+
   onOpen(): void {
-    let settled = false;
-    const settle = (value: string | null) => {
-      if (!settled) {
-        settled = true;
-        this.onSubmit(value);
-      }
-    };
     this.titleEl.setText('E2EE Sync: E2EE password required');
     this.contentEl.createEl('p', {
       text:
@@ -84,11 +86,11 @@ class PasswordPromptModal extends Modal {
     const cancel = row.createEl('button', { text: 'Not now' });
     const unlock = row.createEl('button', { text: 'Unlock sync', cls: 'mod-cta' });
     const submit = () => {
-      settle(input.value || null);
+      this.settle(input.value || null);
       this.close();
     };
     cancel.onclick = () => {
-      settle(null);
+      this.settle(null);
       this.close();
     };
     unlock.onclick = submit;
@@ -99,8 +101,7 @@ class PasswordPromptModal extends Modal {
   }
 
   onClose(): void {
-    // Esc/backdrop close without a choice: nothing to do — onSubmit was either
-    // already called by the buttons or the user will trigger sync again.
+    this.settle(null);
     super.onClose();
   }
 }
@@ -213,6 +214,20 @@ export default class E2eeSyncPlugin extends Plugin {
   private autoSyncTimer: number | null = null;
   private readonly oneShotTimers = new Set<number>();
   private lastErrorNotice = '';
+  private lastErrorSummary: string | null = null;
+  private lastSyncedAt: Date | null = null;
+  private currentStatus: SyncStatus = 'idle';
+  private activeNotice: Notice | null = null;
+  private readonly statusListeners = new Set<(status: SyncStatus) => void>();
+
+  get isSyncing(): boolean {
+    return this.engine?.isBusy || this.currentStatus === 'syncing';
+  }
+
+  onStatusChange(listener: (status: SyncStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => this.statusListeners.delete(listener);
+  }
 
   /** Resolve secret reference through Obsidian's SecretStorage, or return plain value if not stored. */
   resolveSecret(val: string): string {
@@ -312,7 +327,7 @@ export default class E2eeSyncPlugin extends Plugin {
     this.addCommand({
       id: 'enter-session-password',
       name: 'Enter the E2EE password for this session',
-      callback: () => this.promptForSessionPassword(),
+      callback: () => this.promptForSessionPassword(true),
     });
 
     this.addCommand({
@@ -391,9 +406,11 @@ export default class E2eeSyncPlugin extends Plugin {
     }
 
     this.updateStatus('syncing', 'rotating encryption keys…');
+    this.activeNotice = new Notice('E2EE Sync: rotating encryption keys…', 0);
     try {
       await this.engine.rotatePassword(oldPassword, newPassword);
       this.updateStatus('synced');
+      this.finishActiveNotice('E2EE Sync: encryption key rotation complete.', 4000);
       this.setAutoSync(this.settings.autoSyncMinutes);
       this.engine.requestSync();
     } catch (error) {
@@ -406,7 +423,7 @@ export default class E2eeSyncPlugin extends Plugin {
       }
       await this.saveSettings();
       this.updateStatus('error', errorMessage(error));
-      new Notice(`E2EE Sync: rotation failed — ${errorMessage(error)}`, 12000);
+      this.finishActiveNotice(`E2EE Sync: rotation failed — ${errorMessage(error)}`, 8000);
     }
   }
 
@@ -417,6 +434,13 @@ export default class E2eeSyncPlugin extends Plugin {
       ? 'E2EE Sync: the E2EE password was changed on another device'
       : 'E2EE Sync: this E2EE password does not match the vault';
     return new Promise((resolve) => {
+      let settled = false;
+      const settle = (value: string | null) => {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      };
       new (class extends Modal {
         constructor() {
           super(app);
@@ -434,12 +458,12 @@ export default class E2eeSyncPlugin extends Plugin {
           const cancel = row.createEl('button', { text: 'Not now' });
           const unlock = row.createEl('button', { text: 'Unlock sync', cls: 'mod-cta' });
           const submit = () => {
+            settle(input.value || null);
             this.close();
-            resolve(input.value || null);
           };
           cancel.onclick = () => {
+            settle(null);
             this.close();
-            resolve(null);
           };
           unlock.onclick = submit;
           input.addEventListener('keydown', (evt) => {
@@ -448,6 +472,7 @@ export default class E2eeSyncPlugin extends Plugin {
           window.setTimeout(() => input.focus(), 50);
         }
         onClose(): void {
+          settle(null);
           super.onClose();
         }
       })().open();
@@ -462,11 +487,70 @@ export default class E2eeSyncPlugin extends Plugin {
       return;
     }
     if (!this.effectivePassword) {
-      this.promptForSessionPassword();
+      this.promptForSessionPassword(true);
       return;
     }
+    if (this.engine.isBusy) {
+      new Notice('E2EE Sync: sync already in progress.', 3500);
+      return;
+    }
+    this.lastErrorNotice = '';
+    const notice = new Notice('E2EE Sync: syncing…', 0);
+    this.activeNotice = notice;
+    void this.runManualSyncWithNotice(notice);
+  }
+
+  private async runManualSyncWithNotice(notice: Notice): Promise<void> {
     // Interactive run: conflict modals are allowed without the batch limit.
-    void this.engine.runFullSync(true);
+    const summary = await this.engine.runFullSync(true);
+    if (this.activeNotice !== notice) {
+      notice.hide();
+      return;
+    }
+    if (summary) {
+      const hasFailures = summary.failures.length > 0;
+      this.finishActiveNotice(this.formatSyncSummary(summary), hasFailures ? 7000 : 3500);
+    } else {
+      const err = this.lastErrorSummary ?? 'sync failed — check your settings and connection.';
+      this.finishActiveNotice(`E2EE Sync: ${err}`, 7000);
+    }
+  }
+
+  private formatSyncSummary(summary: SyncSummary): string {
+    const parts: string[] = [];
+    if (summary.pushed > 0) parts.push(`${summary.pushed} uploaded`);
+    if (summary.pulled > 0) parts.push(`${summary.pulled} downloaded`);
+    const deleted = summary.deletedLocal + summary.deletedRemote;
+    if (deleted > 0) parts.push(`${deleted} deleted`);
+    if (summary.merged > 0) parts.push(`${summary.merged} auto-merged`);
+    if (summary.conflicts > 0) parts.push(`${summary.conflicts} conflict(s)`);
+    if (summary.skipped > 0) parts.push(`${summary.skipped} skipped`);
+    if (summary.failures.length > 0) parts.push(`${summary.failures.length} failed`);
+    return parts.length === 0
+      ? 'E2EE Sync: already up to date.'
+      : `E2EE Sync: sync complete (${parts.join(', ')}).`;
+  }
+
+  private finishActiveNotice(message: string, durationMs: number): void {
+    const notice = this.activeNotice;
+    this.activeNotice = null;
+    if (!notice) {
+      new Notice(message, durationMs);
+      return;
+    }
+    notice.setMessage(message);
+    const timer = window.setTimeout(() => {
+      this.oneShotTimers.delete(timer);
+      notice.hide();
+    }, durationMs);
+    this.oneShotTimers.add(timer);
+  }
+
+  private clearActiveNotice(): void {
+    if (this.activeNotice) {
+      this.activeNotice.hide();
+      this.activeNotice = null;
+    }
   }
 
   /** PROB-10: verify every remote entry (hash + decryptability), offer repair. */
@@ -475,24 +559,34 @@ export default class E2eeSyncPlugin extends Plugin {
       new Notice('E2EE Sync: configure the plugin before verifying integrity.', 6000);
       return;
     }
+    if (this.engine.isBusy) {
+      new Notice('E2EE Sync: another sync operation is already in progress.', 3500);
+      return;
+    }
+    this.lastErrorNotice = '';
+    this.activeNotice = new Notice('E2EE Sync: verifying vault integrity…', 0);
     this.updateStatus('syncing', 'verifying vault integrity…');
     const report = await this.engine.verifyIntegrity();
     if (!report) {
-      this.updateStatus('error', 'integrity verification failed');
+      const err = this.lastErrorSummary ?? 'integrity verification failed — check connection and settings.';
+      this.updateStatus('error', err);
+      this.finishActiveNotice(`E2EE Sync: ${err}`, 7000);
       return;
     }
 
     const issues = [...report.hashMismatch, ...report.decryptFailed];
     if (issues.length === 0 && report.failures.length === 0) {
       this.updateStatus('synced');
-      new Notice(
-        `✅ E2EE Sync: integrity verified — ${report.checked} file(s) checked, no problems found.`,
-        8000,
+      this.finishActiveNotice(
+        `E2EE Sync: integrity verified (${report.checked} file(s) checked, no issues).`,
+        4000,
       );
       return;
     }
 
-    this.updateStatus('error', `${issues.length} integrity problem(s)`);
+    const problemCount = issues.length + report.failures.length;
+    this.updateStatus('error', `${problemCount} integrity problem(s)`);
+    this.finishActiveNotice(`E2EE Sync: found ${problemCount} integrity problem(s).`, 6000);
     new IntegrityReportModal(
       this.app,
       report.hashMismatch,
@@ -500,27 +594,56 @@ export default class E2eeSyncPlugin extends Plugin {
       report.failures.map((f) => `${f.path} — ${f.error}`),
       async (repair) => {
         if (!repair) return;
+        if (this.engine.isBusy) {
+          new Notice('E2EE Sync: another sync operation is already in progress.', 3500);
+          return;
+        }
+        this.activeNotice = new Notice('E2EE Sync: repairing damaged files…', 0);
         this.updateStatus('syncing', 'repairing…');
-        const { repaired, skipped } = await this.engine.repairPaths(issues);
-        this.updateStatus(repaired.length > 0 ? 'synced' : 'error');
-        new Notice(
-          `E2EE Sync: repaired ${repaired.length} file(s) from local copies` +
-            (skipped.length > 0 ? `; ${skipped.length} skipped (no intact local copy: ${skipped.slice(0, 3).join(', ')}…)` : '.'),
-          12000,
-        );
+        try {
+          const { repaired, skipped } = await this.engine.repairPaths(issues);
+          this.updateStatus(
+            repaired.length > 0 && skipped.length === 0 ? 'synced' : 'error',
+            skipped.length > 0 ? `${skipped.length} repair(s) skipped` : undefined,
+          );
+          this.finishActiveNotice(
+            `E2EE Sync: repaired ${repaired.length} file(s) from local copies` +
+              (skipped.length > 0 ? `; ${skipped.length} skipped (no intact local copy: ${skipped.slice(0, 3).join(', ')}…)` : '.'),
+            skipped.length > 0 ? 8000 : 4000,
+          );
+        } catch (error) {
+          const msg = errorMessage(error);
+          this.updateStatus('error', msg);
+          this.finishActiveNotice(`E2EE Sync: repair failed — ${msg}`, 7000);
+        }
       },
     ).open();
   }
 
   /** Ask for the password when session-only mode has nothing in memory. */
-  private promptForSessionPassword(): void {
-    if (this.settings.rememberEncryptionPassword || this.sessionPassword) return;
+  private promptForSessionPassword(interactive = false): void {
+    if (this.settings.rememberEncryptionPassword) {
+      if (interactive) {
+        new Notice('E2EE Sync: password persistence is enabled in settings.', 4000);
+      }
+      return;
+    }
+    if (this.sessionPassword) {
+      if (interactive) {
+        new Notice('E2EE Sync: session password is already unlocked.', 4000);
+      }
+      return;
+    }
     new PasswordPromptModal(this.app, (password) => {
       if (!password) {
         this.updateStatus('error', 'E2EE password not entered (session-only mode)');
+        if (interactive) {
+          new Notice('E2EE Sync: unlock cancelled — enter password to sync.', 4000);
+        }
         return;
       }
       this.sessionPassword = password;
+      new Notice('E2EE Sync: session unlocked — starting sync…', 3500);
       this.setAutoSync(this.settings.autoSyncMinutes);
       this.engine.requestSync();
     }).open();
@@ -535,9 +658,17 @@ export default class E2eeSyncPlugin extends Plugin {
       new Notice('E2EE Sync: configure the plugin before restoring.', 6000);
       return;
     }
+    if (this.engine.isBusy) {
+      new Notice('E2EE Sync: another sync operation is already in progress.', 3500);
+      return;
+    }
+    this.lastErrorNotice = '';
+    this.activeNotice = new Notice('E2EE Sync: fetching server index…', 0);
     this.updateStatus('syncing', 'preparing restore…');
-    const result = await this.engine.restoreFromServer(async (liveCount) =>
-      confirmDialog(
+    let cancelled = false;
+    const result = await this.engine.restoreFromServer(async (liveCount) => {
+      this.clearActiveNotice();
+      const ok = await confirmDialog(
         this.app,
         'E2EE Sync: restore from server?',
         `The server holds ${liveCount} file(s). This wipes this device's sync journal and re-downloads ` +
@@ -545,13 +676,27 @@ export default class E2eeSyncPlugin extends Plugin {
           'overwritten with the server copy, and files the server does not have stay where they are. ' +
           'Use this on a new or broken device.',
         'Restore now',
-      ),
-    );
-    if (!result) return; // cancelled or failed — the engine already notified
-    new Notice(
+      );
+      if (ok) {
+        this.activeNotice = new Notice(`E2EE Sync: restoring ${liveCount} file(s)…`, 0);
+      } else {
+        cancelled = true;
+      }
+      return ok;
+    });
+    if (!result) {
+      if (cancelled) {
+        this.finishActiveNotice('E2EE Sync: restore cancelled.', 3500);
+      } else {
+        const err = this.lastErrorSummary ?? 'restore failed — check connection and settings.';
+        this.finishActiveNotice(`E2EE Sync: ${err}`, 7000);
+      }
+      return;
+    }
+    this.finishActiveNotice(
       `E2EE Sync: restore finished — ${result.pulled} file(s) downloaded` +
         (result.failures > 0 ? `, ${result.failures} failed.` : '.'),
-      10000,
+      result.failures > 0 ? 7000 : 4000,
     );
   }
 
@@ -636,9 +781,15 @@ export default class E2eeSyncPlugin extends Plugin {
     const text = formatProgress(progress);
     if (this.statusBarEl) this.statusBarEl.setText(`E2EE Sync: ${text}`);
     if (this.ribbonEl) this.ribbonEl.setAttribute('aria-label', `E2EE Sync: ${text}`);
+    if (this.activeNotice) this.activeNotice.setMessage(`E2EE Sync: ${text}`);
+  }
+
+  private formatTime(date: Date): string {
+    return date.toTimeString().slice(0, 5);
   }
 
   private updateStatus(status: SyncStatus, message?: string): void {
+    this.currentStatus = status;
     const icons: Record<SyncStatus, string> = {
       idle: 'refresh-cw',
       syncing: 'refresh-cw',
@@ -646,31 +797,55 @@ export default class E2eeSyncPlugin extends Plugin {
       error: 'alert-triangle',
       offline: 'cloud-off',
     };
+
+    if (status === 'synced') {
+      this.lastSyncedAt = new Date();
+      this.lastErrorSummary = null;
+      this.lastErrorNotice = '';
+    } else if ((status === 'error' || status === 'offline') && message) {
+      this.lastErrorSummary = message;
+    }
+
+    const syncedTime = this.lastSyncedAt ? this.formatTime(this.lastSyncedAt) : null;
     const labels: Record<SyncStatus, string> = {
       idle: 'idle',
       syncing: 'syncing…',
-      synced: 'synced',
+      synced: syncedTime ? `synced ${syncedTime}` : 'synced',
       error: 'error',
       offline: 'offline',
     };
 
+    const tooltip =
+      message
+        ? `E2EE Sync: ${message}`
+        : status === 'synced' && syncedTime
+          ? `E2EE Sync: last synced at ${syncedTime}`
+          : this.lastErrorSummary && status !== 'syncing'
+            ? `E2EE Sync: ${labels[status]} (last error: ${this.lastErrorSummary})`
+            : `E2EE Sync: ${labels[status]}`;
+
     if (this.ribbonEl) {
       setIcon(this.ribbonEl, icons[status]);
       this.ribbonEl.className = `clickable-icon ribbon-clickable e2ee-ribbon-${status}`;
-      this.ribbonEl.setAttribute('aria-label', `E2EE Sync: ${message ?? labels[status]}`);
+      this.ribbonEl.setAttribute('aria-label', tooltip);
+      this.ribbonEl.setAttribute('title', tooltip);
     }
 
     if (this.statusBarEl) {
       this.statusBarEl.setText(`E2EE Sync: ${labels[status]}`);
       this.statusBarEl.className = `status-bar-item e2ee-${status}`;
-      if (message) this.statusBarEl.setAttribute('aria-label', message);
+      this.statusBarEl.setAttribute('aria-label', tooltip);
+      this.statusBarEl.setAttribute('title', tooltip);
     }
 
-    if ((status === 'error' || status === 'offline') && message && message !== this.lastErrorNotice) {
+    if ((status === 'error' || status === 'offline') && message && !this.activeNotice && message !== this.lastErrorNotice) {
       this.lastErrorNotice = message;
-      new Notice(`E2EE Sync: ${message}`, 8000);
+      new Notice(`E2EE Sync: ${message}`, 7000);
     }
-    if (status === 'syncing') this.lastErrorNotice = '';
+
+    for (const listener of this.statusListeners) {
+      listener(status);
+    }
   }
 }
 

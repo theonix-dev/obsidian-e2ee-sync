@@ -613,6 +613,11 @@ export class SyncEngine {
 
   private running = false;
   private rerunRequested = false;
+
+  /** True while any sync, restore, integrity check, repair, or key rotation is active. */
+  get isBusy(): boolean {
+    return this.running || this.rotating;
+  }
   private journalOpsSinceFlush = 0;
   /** Obsidian's configuration folder (Vault#configDir) — excluded from sync. */
   private readonly configDir: string;
@@ -721,6 +726,7 @@ export class SyncEngine {
         return null;
       }
 
+      this.ctx.setStatus('syncing');
       const api = this.ensureApi(settings);
 
       // PROB-6: the index request comes first, conditionally. A 304 means
@@ -737,7 +743,6 @@ export class SyncEngine {
 
       const setup = await this.ensureSetup(api, password, indexResult.index);
       this.lastIndexEtag = indexResult.etag;
-      this.ctx.setStatus('syncing');
 
       const remoteAll = this.canonicalizeRemote(indexResult.index.files ?? {});
       // IMP-6: config/* entries belong to the hidden-configuration namespace
@@ -806,7 +811,7 @@ export class SyncEngine {
       this.ctx.setStatus(summary.failures.length === 0 ? 'synced' : 'error',
         summary.failures.length === 0 ? undefined : `${summary.failures.length} file(s) failed`);
 
-      if (summary.conflicts > 0 || summary.merged > 0 || summary.skipped > 0 || summary.failures.length > 0) {
+      if (!this.runInteractive && (summary.conflicts > 0 || summary.merged > 0 || summary.skipped > 0 || summary.failures.length > 0)) {
         const parts = [
           `${summary.pushed} pushed`,
           `${summary.pulled} pulled`,
@@ -821,7 +826,6 @@ export class SyncEngine {
     } catch (error) {
       const offline = error instanceof ApiError && error.isNetworkError;
       this.ctx.setStatus(offline ? 'offline' : 'error', errorMessage(error));
-      this.ctx.notify(`E2EE Sync failed: ${errorMessage(error)}`, 8000);
       return null;
     } finally {
       this.running = false;
@@ -1670,8 +1674,8 @@ export class SyncEngine {
       );
       return { pulled: summary.pulled, failures: summary.failures.length };
     } catch (error) {
-      this.ctx.setStatus('error', errorMessage(error));
-      this.ctx.notify(`E2EE Sync: restore failed — ${errorMessage(error)}`, 8000);
+      const offline = error instanceof ApiError && error.isNetworkError;
+      this.ctx.setStatus(offline ? 'offline' : 'error', errorMessage(error));
       return null;
     } finally {
       this.planLocals = null;
@@ -1694,6 +1698,11 @@ export class SyncEngine {
       this.ctx.notify('E2EE Sync: set server URL, API token and E2EE password first.');
       return null;
     }
+    if (this.running || this.rotating) {
+      this.ctx.notify('E2EE Sync: a sync is already running — try again when it finishes.');
+      return null;
+    }
+    this.running = true;
     try {
       const api = this.ensureApi(settings);
       const { index } = await api.getIndex();
@@ -1710,6 +1719,7 @@ export class SyncEngine {
         failures: [] as Array<{ path: string; error: string }>,
       };
 
+      let done = 0;
       await this.runPool(targets, 3, async ({ key, path, info }) => {
         try {
           const blob = await api.download(key);
@@ -1726,12 +1736,17 @@ export class SyncEngine {
         } catch (error) {
           if (error instanceof CryptoError) report.decryptFailed.push(path);
           else report.failures.push({ path, error: errorMessage(error) });
+        } finally {
+          done++;
+          this.ctx.setProgress?.({ done, total: targets.length, phase: 'pull', currentPath: path });
         }
       });
       return report;
     } catch (error) {
-      this.ctx.notify(`E2EE Sync: integrity verification failed — ${errorMessage(error)}`, 8000);
+      this.ctx.setStatus('error', errorMessage(error));
       return null;
+    } finally {
+      this.running = false;
     }
   }
 
@@ -1741,46 +1756,58 @@ export class SyncEngine {
    * local file are skipped and reported.
    */
   async repairPaths(paths: string[]): Promise<{ repaired: string[]; skipped: string[] }> {
-    const settings = this.ctx.getSettings();
-    const password = this.passwordOverride ?? settings.encryptionPassword;
-    const api = this.ensureApi(settings);
-    const meta = await api.getMeta();
-    const salt = await saltFromVaultId(meta.vaultId);
-    const cryptoMgr = new CryptoManager(password, salt);
-    const km = await cryptoMgr.keyMaterial(salt);
-    const setup: SyncSetup = { api, crypto: cryptoMgr, salt, keyIdHex: toHex(km.keyId) };
+    if (this.running || this.rotating) {
+      throw new Error('A sync operation is already in progress.');
+    }
+    this.running = true;
+    try {
+      const settings = this.ctx.getSettings();
+      const password = this.passwordOverride ?? settings.encryptionPassword;
+      const api = this.ensureApi(settings);
+      const meta = await api.getMeta();
+      const salt = await saltFromVaultId(meta.vaultId);
+      const cryptoMgr = new CryptoManager(password, salt);
+      const km = await cryptoMgr.keyMaterial(salt);
+      const setup: SyncSetup = { api, crypto: cryptoMgr, salt, keyIdHex: toHex(km.keyId) };
 
-    const repaired: string[] = [];
-    const skipped: string[] = [];
-    await this.runPool(paths, 2, async (path) => {
-      try {
-        const localPath = this.serverPathToLocal(path) ?? path;
-        const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
-        if (!(file instanceof TFile)) {
+      const repaired: string[] = [];
+      const skipped: string[] = [];
+      let done = 0;
+      await this.runPool(paths, 2, async (path) => {
+        try {
+          const localPath = this.serverPathToLocal(path) ?? path;
+          const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
+          if (!(file instanceof TFile)) {
+            skipped.push(path);
+            return;
+          }
+          const plaintext = await this.ctx.app.vault.readBinary(file);
+          const record = this.recordFor(path);
+          const version = (record?.remoteVersion ?? 0) + 1;
+          const uploaded = await this.encryptAndUpload(setup, path, plaintext, file.stat.mtime, version);
+          const repairEntry: SyncRecord = {
+            localMtime: file.stat.mtime,
+            remoteHash: uploaded.entry.hash,
+            remoteMtime: uploaded.entry.mtime,
+            remoteVersion: version,
+          };
+          this.setMergeBase(path, repairEntry, plaintext);
+          this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes);
+          this.putRecord(path, repairEntry);
+          this.markJournalDirty();
+          repaired.push(path);
+        } catch {
           skipped.push(path);
-          return;
+        } finally {
+          done++;
+          this.ctx.setProgress?.({ done, total: paths.length, phase: 'push', currentPath: path });
         }
-        const plaintext = await this.ctx.app.vault.readBinary(file);
-        const record = this.recordFor(path);
-        const version = (record?.remoteVersion ?? 0) + 1;
-        const uploaded = await this.encryptAndUpload(setup, path, plaintext, file.stat.mtime, version);
-        const repairEntry: SyncRecord = {
-          localMtime: file.stat.mtime,
-          remoteHash: uploaded.entry.hash,
-          remoteMtime: uploaded.entry.mtime,
-          remoteVersion: version,
-        };
-        this.setMergeBase(path, repairEntry, plaintext);
-        this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes);
-        this.putRecord(path, repairEntry);
-        this.markJournalDirty();
-        repaired.push(path);
-      } catch {
-        skipped.push(path);
-      }
-    });
-    await this.flushJournal(true);
-    return { repaired, skipped };
+      });
+      await this.flushJournal(true);
+      return { repaired, skipped };
+    } finally {
+      this.running = false;
+    }
   }
 
   // ---------------------------------------------------- password rotation

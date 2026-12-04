@@ -97,21 +97,25 @@ var SyncApi = class {
         (0, import_obsidian.requestUrl)(params),
         new Promise(
           (_, reject) => window.setTimeout(
-            () => reject(
-              new ApiError(
-                `Request timed out after ${this.timeoutMs} ms: ${method} ${url}`,
-                0,
-                true
-              )
-            ),
+            () => {
+              const seconds = Math.max(1, Math.round(this.timeoutMs / 1e3));
+              reject(
+                new ApiError(
+                  `Request timed out after ${seconds}s \u2014 check your server URL and internet connection.`,
+                  0,
+                  true
+                )
+              );
+            },
             this.timeoutMs
           )
         )
       ]);
     } catch (error) {
       if (error instanceof ApiError) throw error;
+      const cause = error instanceof Error ? error.message : String(error);
       throw new ApiError(
-        `Network error: ${method} ${url} \u2014 ${error instanceof Error ? error.message : String(error)}`,
+        `Cannot reach sync server (${cause}) \u2014 check your internet connection and server URL.`,
         -1,
         true
       );
@@ -119,16 +123,33 @@ var SyncApi = class {
     if ((response.status < 200 || response.status >= 300) && response.status !== 304) {
       let detail = "";
       try {
-        detail = ((_b = response.text) != null ? _b : "").slice(0, MAX_ERROR_BODY_CHARS);
+        detail = ((_b = response.text) != null ? _b : "").slice(0, MAX_ERROR_BODY_CHARS).trim();
       } catch (e) {
         detail = "";
       }
-      throw new ApiError(
-        `HTTP ${response.status} on ${method} ${url}${detail ? ` \u2014 ${detail}` : ""}`,
-        response.status
-      );
+      throw new ApiError(this.formatHttpError(response.status, method, detail), response.status);
     }
     return response;
+  }
+  /** Map HTTP status codes to human-readable causes with actionable next steps. */
+  formatHttpError(status, method, detail) {
+    const suffix = detail ? ` (${detail})` : "";
+    if (status === 401 || status === 403) {
+      return `Authentication rejected (${status}) \u2014 verify your API token in settings.${suffix}`;
+    }
+    if (status === 404) {
+      return `Server endpoint not found (404) \u2014 check your server URL in settings.${suffix}`;
+    }
+    if (status === 413) {
+      return `Upload rejected as too large (413) \u2014 file exceeds server limit.${suffix}`;
+    }
+    if (status === 429) {
+      return `Too many requests (429) \u2014 wait a moment and try again.${suffix}`;
+    }
+    if (status >= 500) {
+      return `Sync server error (${status}) \u2014 check the server status or logs.${suffix}`;
+    }
+    return `Unexpected server response (${status} on ${method})${suffix}.`;
   }
   parseJson(response) {
     try {
@@ -1396,6 +1417,10 @@ var _SyncEngine = class _SyncEngine {
       };
     });
   }
+  /** True while any sync, restore, integrity check, repair, or key rotation is active. */
+  get isBusy() {
+    return this.running || this.rotating;
+  }
   dispose() {
     for (const t of this.debounces.values()) window.clearTimeout(t);
     this.debounces.clear();
@@ -1481,6 +1506,7 @@ var _SyncEngine = class _SyncEngine {
         this.ctx.notify("E2EE Sync: set server URL, API token and E2EE password in the plugin settings first.");
         return null;
       }
+      this.ctx.setStatus("syncing");
       const api = this.ensureApi(settings);
       const indexResult = await api.getIndex(this.lastIndexEtag || void 0);
       if (indexResult.notModified) {
@@ -1498,7 +1524,6 @@ var _SyncEngine = class _SyncEngine {
       }
       const setup = await this.ensureSetup(api, password, indexResult.index);
       this.lastIndexEtag = indexResult.etag;
-      this.ctx.setStatus("syncing");
       const remoteAll = this.canonicalizeRemote((_b = indexResult.index.files) != null ? _b : {});
       const remote = /* @__PURE__ */ new Map();
       for (const [key, entry] of remoteAll) {
@@ -1543,7 +1568,7 @@ var _SyncEngine = class _SyncEngine {
         summary.failures.length === 0 ? "synced" : "error",
         summary.failures.length === 0 ? void 0 : `${summary.failures.length} file(s) failed`
       );
-      if (summary.conflicts > 0 || summary.merged > 0 || summary.skipped > 0 || summary.failures.length > 0) {
+      if (!this.runInteractive && (summary.conflicts > 0 || summary.merged > 0 || summary.skipped > 0 || summary.failures.length > 0)) {
         const parts = [
           `${summary.pushed} pushed`,
           `${summary.pulled} pulled`,
@@ -1558,7 +1583,6 @@ var _SyncEngine = class _SyncEngine {
     } catch (error) {
       const offline = error instanceof ApiError && error.isNetworkError;
       this.ctx.setStatus(offline ? "offline" : "error", errorMessage(error));
-      this.ctx.notify(`E2EE Sync failed: ${errorMessage(error)}`, 8e3);
       return null;
     } finally {
       this.running = false;
@@ -2287,8 +2311,8 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       );
       return { pulled: summary.pulled, failures: summary.failures.length };
     } catch (error) {
-      this.ctx.setStatus("error", errorMessage(error));
-      this.ctx.notify(`E2EE Sync: restore failed \u2014 ${errorMessage(error)}`, 8e3);
+      const offline = error instanceof ApiError && error.isNetworkError;
+      this.ctx.setStatus(offline ? "offline" : "error", errorMessage(error));
       return null;
     } finally {
       this.planLocals = null;
@@ -2305,6 +2329,11 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       this.ctx.notify("E2EE Sync: set server URL, API token and E2EE password first.");
       return null;
     }
+    if (this.running || this.rotating) {
+      this.ctx.notify("E2EE Sync: a sync is already running \u2014 try again when it finishes.");
+      return null;
+    }
+    this.running = true;
     try {
       const api = this.ensureApi(settings);
       const { index } = await api.getIndex();
@@ -2316,7 +2345,9 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
         decryptFailed: [],
         failures: []
       };
+      let done = 0;
       await this.runPool(targets, 3, async ({ key, path, info }) => {
+        var _a2, _b;
         try {
           const blob = await api.download(key);
           report.checked++;
@@ -2332,12 +2363,17 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
         } catch (error) {
           if (error instanceof CryptoError) report.decryptFailed.push(path);
           else report.failures.push({ path, error: errorMessage(error) });
+        } finally {
+          done++;
+          (_b = (_a2 = this.ctx).setProgress) == null ? void 0 : _b.call(_a2, { done, total: targets.length, phase: "pull", currentPath: path });
         }
       });
       return report;
     } catch (error) {
-      this.ctx.notify(`E2EE Sync: integrity verification failed \u2014 ${errorMessage(error)}`, 8e3);
+      this.ctx.setStatus("error", errorMessage(error));
       return null;
+    } finally {
+      this.running = false;
     }
   }
   /**
@@ -2347,46 +2383,58 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
    */
   async repairPaths(paths) {
     var _a;
-    const settings = this.ctx.getSettings();
-    const password = (_a = this.passwordOverride) != null ? _a : settings.encryptionPassword;
-    const api = this.ensureApi(settings);
-    const meta = await api.getMeta();
-    const salt = await saltFromVaultId(meta.vaultId);
-    const cryptoMgr = new CryptoManager(password, salt);
-    const km = await cryptoMgr.keyMaterial(salt);
-    const setup = { api, crypto: cryptoMgr, salt, keyIdHex: toHex(km.keyId) };
-    const repaired = [];
-    const skipped = [];
-    await this.runPool(paths, 2, async (path) => {
-      var _a2, _b;
-      try {
-        const localPath = (_a2 = this.serverPathToLocal(path)) != null ? _a2 : path;
-        const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
-        if (!(file instanceof import_obsidian2.TFile)) {
+    if (this.running || this.rotating) {
+      throw new Error("A sync operation is already in progress.");
+    }
+    this.running = true;
+    try {
+      const settings = this.ctx.getSettings();
+      const password = (_a = this.passwordOverride) != null ? _a : settings.encryptionPassword;
+      const api = this.ensureApi(settings);
+      const meta = await api.getMeta();
+      const salt = await saltFromVaultId(meta.vaultId);
+      const cryptoMgr = new CryptoManager(password, salt);
+      const km = await cryptoMgr.keyMaterial(salt);
+      const setup = { api, crypto: cryptoMgr, salt, keyIdHex: toHex(km.keyId) };
+      const repaired = [];
+      const skipped = [];
+      let done = 0;
+      await this.runPool(paths, 2, async (path) => {
+        var _a2, _b, _c, _d;
+        try {
+          const localPath = (_a2 = this.serverPathToLocal(path)) != null ? _a2 : path;
+          const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
+          if (!(file instanceof import_obsidian2.TFile)) {
+            skipped.push(path);
+            return;
+          }
+          const plaintext = await this.ctx.app.vault.readBinary(file);
+          const record = this.recordFor(path);
+          const version = ((_b = record == null ? void 0 : record.remoteVersion) != null ? _b : 0) + 1;
+          const uploaded = await this.encryptAndUpload(setup, path, plaintext, file.stat.mtime, version);
+          const repairEntry = {
+            localMtime: file.stat.mtime,
+            remoteHash: uploaded.entry.hash,
+            remoteMtime: uploaded.entry.mtime,
+            remoteVersion: version
+          };
+          this.setMergeBase(path, repairEntry, plaintext);
+          this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes);
+          this.putRecord(path, repairEntry);
+          this.markJournalDirty();
+          repaired.push(path);
+        } catch (e) {
           skipped.push(path);
-          return;
+        } finally {
+          done++;
+          (_d = (_c = this.ctx).setProgress) == null ? void 0 : _d.call(_c, { done, total: paths.length, phase: "push", currentPath: path });
         }
-        const plaintext = await this.ctx.app.vault.readBinary(file);
-        const record = this.recordFor(path);
-        const version = ((_b = record == null ? void 0 : record.remoteVersion) != null ? _b : 0) + 1;
-        const uploaded = await this.encryptAndUpload(setup, path, plaintext, file.stat.mtime, version);
-        const repairEntry = {
-          localMtime: file.stat.mtime,
-          remoteHash: uploaded.entry.hash,
-          remoteMtime: uploaded.entry.mtime,
-          remoteVersion: version
-        };
-        this.setMergeBase(path, repairEntry, plaintext);
-        this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes);
-        this.putRecord(path, repairEntry);
-        this.markJournalDirty();
-        repaired.push(path);
-      } catch (e) {
-        skipped.push(path);
-      }
-    });
-    await this.flushJournal(true);
-    return { repaired, skipped };
+      });
+      await this.flushJournal(true);
+      return { repaired, skipped };
+    } finally {
+      this.running = false;
+    }
   }
   // ---------------------------------------------------- password rotation
   /**
@@ -2780,6 +2828,10 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
+    this.isTestingConnection = false;
+    this.testConnBtn = null;
+    this.syncNowBtn = null;
+    this.unsubscribeStatus = null;
   }
   getSettingDefinitions() {
     return [
@@ -2940,6 +2992,9 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     ];
   }
   display() {
+    var _a;
+    (_a = this.unsubscribeStatus) == null ? void 0 : _a.call(this);
+    this.unsubscribeStatus = null;
     super.display();
     const maskedPlaceholders = /* @__PURE__ */ new Set(["Paste API token", "Enter E2EE password"]);
     this.containerEl.querySelectorAll("input").forEach((input) => {
@@ -2947,6 +3002,72 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
         input.type = "password";
       }
     });
+    this.testConnBtn = null;
+    this.syncNowBtn = null;
+    this.containerEl.querySelectorAll(".setting-item").forEach((item) => {
+      var _a2, _b;
+      const name = (_b = (_a2 = item.querySelector(".setting-item-name")) == null ? void 0 : _a2.textContent) == null ? void 0 : _b.trim();
+      const btn = item.querySelector(".setting-item-control button");
+      if (!btn) return;
+      if (name === "Test connection") this.testConnBtn = btn;
+      else if (name === "Sync now") this.syncNowBtn = btn;
+    });
+    this.unsubscribeStatus = this.plugin.onStatusChange(() => this.refreshActionButtons());
+    this.refreshActionButtons();
+  }
+  hide() {
+    var _a;
+    (_a = this.unsubscribeStatus) == null ? void 0 : _a.call(this);
+    this.unsubscribeStatus = null;
+    this.testConnBtn = null;
+    this.syncNowBtn = null;
+    super.hide();
+  }
+  refreshActionButtons() {
+    const s = this.plugin.settings;
+    const hasUrl = Boolean(s.serverUrl.trim());
+    const urlProblem = hasUrl ? validateServerUrl(s.serverUrl) : null;
+    const hasToken = Boolean(this.plugin.effectiveApiToken);
+    const hasPassword = Boolean(this.plugin.effectivePassword);
+    if (this.testConnBtn) {
+      this.testConnBtn.classList.toggle("e2ee-btn-loading", this.isTestingConnection);
+      if (this.isTestingConnection) {
+        this.testConnBtn.disabled = true;
+        this.testConnBtn.textContent = "Testing\u2026";
+        this.testConnBtn.setAttribute("aria-label", "Testing server connection\u2026");
+      } else if (!hasUrl || !hasToken || Boolean(urlProblem)) {
+        const hint = urlProblem != null ? urlProblem : "Enter Server URL and API token first.";
+        this.testConnBtn.disabled = true;
+        this.testConnBtn.textContent = "Test connection";
+        this.testConnBtn.setAttribute("aria-label", hint);
+        this.testConnBtn.title = hint;
+      } else {
+        this.testConnBtn.disabled = false;
+        this.testConnBtn.textContent = "Test connection";
+        this.testConnBtn.setAttribute("aria-label", "Checks reachability, the API token and key derivation.");
+        this.testConnBtn.title = "";
+      }
+    }
+    if (this.syncNowBtn) {
+      const syncing = this.plugin.isSyncing;
+      this.syncNowBtn.classList.toggle("e2ee-btn-loading", syncing);
+      if (syncing) {
+        this.syncNowBtn.disabled = true;
+        this.syncNowBtn.textContent = "Syncing\u2026";
+        this.syncNowBtn.setAttribute("aria-label", "Sync already in progress.");
+      } else if (!hasUrl || !hasToken || !hasPassword || Boolean(urlProblem)) {
+        const hint = urlProblem != null ? urlProblem : "Configure Server URL, API token, and E2EE password first.";
+        this.syncNowBtn.disabled = true;
+        this.syncNowBtn.textContent = "Sync now";
+        this.syncNowBtn.setAttribute("aria-label", hint);
+        this.syncNowBtn.title = hint;
+      } else {
+        this.syncNowBtn.disabled = false;
+        this.syncNowBtn.textContent = "Sync now";
+        this.syncNowBtn.setAttribute("aria-label", "Run a full synchronization cycle immediately.");
+        this.syncNowBtn.title = "";
+      }
+    }
   }
   getControlValue(key) {
     const dot = key.indexOf(".");
@@ -2979,6 +3100,7 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
         plugin.settings.encryptionPassword = "";
       }
       await plugin.onEncryptionPasswordChanged(oldPassword);
+      this.refreshActionButtons();
       return;
     }
     if (key === "rememberEncryptionPassword") {
@@ -2991,11 +3113,13 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
       }
       plugin.settings.rememberEncryptionPassword = remember;
       await plugin.saveSettings();
+      this.refreshActionButtons();
       return;
     }
     if (key === "apiToken") {
       plugin.settings.apiToken = String(value != null ? value : "").trim();
       await plugin.saveSettings();
+      this.refreshActionButtons();
       return;
     }
     plugin.settings[key] = value;
@@ -3003,25 +3127,40 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     if (key === "autoSyncMinutes") {
       this.plugin.setAutoSync(Number(value) || 0);
     }
+    this.refreshActionButtons();
   }
   async runConnectionTest() {
+    if (this.isTestingConnection) return;
     const s = this.plugin.settings;
+    const apiToken = this.plugin.effectiveApiToken;
+    if (!s.serverUrl.trim() || !apiToken) {
+      new import_obsidian3.Notice("E2EE Sync: enter the server URL and API token first.", 6e3);
+      return;
+    }
+    const urlProblem = validateServerUrl(s.serverUrl);
+    if (urlProblem) {
+      new import_obsidian3.Notice(`E2EE Sync: ${urlProblem}`, 6e3);
+      return;
+    }
+    this.isTestingConnection = true;
+    this.refreshActionButtons();
+    const notice = new import_obsidian3.Notice("E2EE Sync: testing connection\u2026", 0);
+    const startedAt = Date.now();
     try {
-      const apiToken = this.plugin.effectiveApiToken;
-      if (!s.serverUrl || !apiToken) {
-        throw new Error("Enter the server URL and API token first.");
-      }
-      const problem = validateServerUrl(s.serverUrl);
-      if (problem) new import_obsidian3.Notice(`\u26A0\uFE0F ${problem}`, 6e3);
       const api = new SyncApi(s.serverUrl, apiToken);
       const result = await api.testConnection();
       await deriveKey("probe", await saltFromVaultId(result.vaultId), 1e3);
-      new import_obsidian3.Notice(
-        `\u2705 Connected \u2014 ${result.fileCount} file(s) on the server (vault ${result.vaultId.slice(0, 8)}\u2026).`,
-        6e3
+      const elapsedMs = Date.now() - startedAt;
+      notice.setMessage(
+        `E2EE Sync: server online (${elapsedMs} ms) \u2014 ${result.fileCount} file(s) on server (vault ${result.vaultId.slice(0, 8)}\u2026).`
       );
+      window.setTimeout(() => notice.hide(), 4e3);
     } catch (error) {
-      new import_obsidian3.Notice(`\u274C ${errorMessage(error)}`, 1e4);
+      notice.setMessage(`E2EE Sync: connection test failed \u2014 ${errorMessage(error)}`);
+      window.setTimeout(() => notice.hide(), 7e3);
+    } finally {
+      this.isTestingConnection = false;
+      this.refreshActionButtons();
     }
   }
 };
@@ -3091,15 +3230,15 @@ var PasswordPromptModal = class extends import_obsidian4.Modal {
   constructor(app, onSubmit) {
     super(app);
     this.onSubmit = onSubmit;
+    this.settled = false;
+  }
+  settle(value) {
+    if (!this.settled) {
+      this.settled = true;
+      this.onSubmit(value);
+    }
   }
   onOpen() {
-    let settled = false;
-    const settle = (value) => {
-      if (!settled) {
-        settled = true;
-        this.onSubmit(value);
-      }
-    };
     this.titleEl.setText("E2EE Sync: E2EE password required");
     this.contentEl.createEl("p", {
       text: "This device is configured to keep the E2EE password in memory only. Enter it to unlock sync for this session \u2014 it will not be written to disk."
@@ -3110,11 +3249,11 @@ var PasswordPromptModal = class extends import_obsidian4.Modal {
     const cancel = row.createEl("button", { text: "Not now" });
     const unlock = row.createEl("button", { text: "Unlock sync", cls: "mod-cta" });
     const submit = () => {
-      settle(input.value || null);
+      this.settle(input.value || null);
       this.close();
     };
     cancel.onclick = () => {
-      settle(null);
+      this.settle(null);
       this.close();
     };
     unlock.onclick = submit;
@@ -3124,6 +3263,7 @@ var PasswordPromptModal = class extends import_obsidian4.Modal {
     window.setTimeout(() => input.focus(), 50);
   }
   onClose() {
+    this.settle(null);
     super.onClose();
   }
 };
@@ -3216,6 +3356,19 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     this.autoSyncTimer = null;
     this.oneShotTimers = /* @__PURE__ */ new Set();
     this.lastErrorNotice = "";
+    this.lastErrorSummary = null;
+    this.lastSyncedAt = null;
+    this.currentStatus = "idle";
+    this.activeNotice = null;
+    this.statusListeners = /* @__PURE__ */ new Set();
+  }
+  get isSyncing() {
+    var _a;
+    return ((_a = this.engine) == null ? void 0 : _a.isBusy) || this.currentStatus === "syncing";
+  }
+  onStatusChange(listener) {
+    this.statusListeners.add(listener);
+    return () => this.statusListeners.delete(listener);
   }
   /** Resolve secret reference through Obsidian's SecretStorage, or return plain value if not stored. */
   resolveSecret(val) {
@@ -3296,7 +3449,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     this.addCommand({
       id: "enter-session-password",
       name: "Enter the E2EE password for this session",
-      callback: () => this.promptForSessionPassword()
+      callback: () => this.promptForSessionPassword(true)
     });
     this.addCommand({
       id: "verify-vault-integrity",
@@ -3359,9 +3512,11 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       return;
     }
     this.updateStatus("syncing", "rotating encryption keys\u2026");
+    this.activeNotice = new import_obsidian4.Notice("E2EE Sync: rotating encryption keys\u2026", 0);
     try {
       await this.engine.rotatePassword(oldPassword, newPassword);
       this.updateStatus("synced");
+      this.finishActiveNotice("E2EE Sync: encryption key rotation complete.", 4e3);
       this.setAutoSync(this.settings.autoSyncMinutes);
       this.engine.requestSync();
     } catch (error) {
@@ -3373,7 +3528,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       }
       await this.saveSettings();
       this.updateStatus("error", errorMessage(error));
-      new import_obsidian4.Notice(`E2EE Sync: rotation failed \u2014 ${errorMessage(error)}`, 12e3);
+      this.finishActiveNotice(`E2EE Sync: rotation failed \u2014 ${errorMessage(error)}`, 8e3);
     }
   }
   /** Engine callback: verifiers of unknown keys exist — the password changed elsewhere. */
@@ -3381,6 +3536,13 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     const app = this.app;
     const title = reason === "changed" ? "E2EE Sync: the E2EE password was changed on another device" : "E2EE Sync: this E2EE password does not match the vault";
     return new Promise((resolve) => {
+      let settled = false;
+      const settle = (value) => {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      };
       new class extends import_obsidian4.Modal {
         constructor() {
           super(app);
@@ -3396,12 +3558,12 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
           const cancel = row.createEl("button", { text: "Not now" });
           const unlock = row.createEl("button", { text: "Unlock sync", cls: "mod-cta" });
           const submit = () => {
+            settle(input.value || null);
             this.close();
-            resolve(input.value || null);
           };
           cancel.onclick = () => {
+            settle(null);
             this.close();
-            resolve(null);
           };
           unlock.onclick = submit;
           input.addEventListener("keydown", (evt) => {
@@ -3410,6 +3572,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
           window.setTimeout(() => input.focus(), 50);
         }
         onClose() {
+          settle(null);
           super.onClose();
         }
       }().open();
@@ -3422,33 +3585,98 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       return;
     }
     if (!this.effectivePassword) {
-      this.promptForSessionPassword();
+      this.promptForSessionPassword(true);
       return;
     }
-    void this.engine.runFullSync(true);
+    if (this.engine.isBusy) {
+      new import_obsidian4.Notice("E2EE Sync: sync already in progress.", 3500);
+      return;
+    }
+    this.lastErrorNotice = "";
+    const notice = new import_obsidian4.Notice("E2EE Sync: syncing\u2026", 0);
+    this.activeNotice = notice;
+    void this.runManualSyncWithNotice(notice);
+  }
+  async runManualSyncWithNotice(notice) {
+    var _a;
+    const summary = await this.engine.runFullSync(true);
+    if (this.activeNotice !== notice) {
+      notice.hide();
+      return;
+    }
+    if (summary) {
+      const hasFailures = summary.failures.length > 0;
+      this.finishActiveNotice(this.formatSyncSummary(summary), hasFailures ? 7e3 : 3500);
+    } else {
+      const err = (_a = this.lastErrorSummary) != null ? _a : "sync failed \u2014 check your settings and connection.";
+      this.finishActiveNotice(`E2EE Sync: ${err}`, 7e3);
+    }
+  }
+  formatSyncSummary(summary) {
+    const parts = [];
+    if (summary.pushed > 0) parts.push(`${summary.pushed} uploaded`);
+    if (summary.pulled > 0) parts.push(`${summary.pulled} downloaded`);
+    const deleted = summary.deletedLocal + summary.deletedRemote;
+    if (deleted > 0) parts.push(`${deleted} deleted`);
+    if (summary.merged > 0) parts.push(`${summary.merged} auto-merged`);
+    if (summary.conflicts > 0) parts.push(`${summary.conflicts} conflict(s)`);
+    if (summary.skipped > 0) parts.push(`${summary.skipped} skipped`);
+    if (summary.failures.length > 0) parts.push(`${summary.failures.length} failed`);
+    return parts.length === 0 ? "E2EE Sync: already up to date." : `E2EE Sync: sync complete (${parts.join(", ")}).`;
+  }
+  finishActiveNotice(message, durationMs) {
+    const notice = this.activeNotice;
+    this.activeNotice = null;
+    if (!notice) {
+      new import_obsidian4.Notice(message, durationMs);
+      return;
+    }
+    notice.setMessage(message);
+    const timer = window.setTimeout(() => {
+      this.oneShotTimers.delete(timer);
+      notice.hide();
+    }, durationMs);
+    this.oneShotTimers.add(timer);
+  }
+  clearActiveNotice() {
+    if (this.activeNotice) {
+      this.activeNotice.hide();
+      this.activeNotice = null;
+    }
   }
   /** PROB-10: verify every remote entry (hash + decryptability), offer repair. */
   async runIntegrityCheck() {
+    var _a;
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
       new import_obsidian4.Notice("E2EE Sync: configure the plugin before verifying integrity.", 6e3);
       return;
     }
+    if (this.engine.isBusy) {
+      new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      return;
+    }
+    this.lastErrorNotice = "";
+    this.activeNotice = new import_obsidian4.Notice("E2EE Sync: verifying vault integrity\u2026", 0);
     this.updateStatus("syncing", "verifying vault integrity\u2026");
     const report = await this.engine.verifyIntegrity();
     if (!report) {
-      this.updateStatus("error", "integrity verification failed");
+      const err = (_a = this.lastErrorSummary) != null ? _a : "integrity verification failed \u2014 check connection and settings.";
+      this.updateStatus("error", err);
+      this.finishActiveNotice(`E2EE Sync: ${err}`, 7e3);
       return;
     }
     const issues = [...report.hashMismatch, ...report.decryptFailed];
     if (issues.length === 0 && report.failures.length === 0) {
       this.updateStatus("synced");
-      new import_obsidian4.Notice(
-        `\u2705 E2EE Sync: integrity verified \u2014 ${report.checked} file(s) checked, no problems found.`,
-        8e3
+      this.finishActiveNotice(
+        `E2EE Sync: integrity verified (${report.checked} file(s) checked, no issues).`,
+        4e3
       );
       return;
     }
-    this.updateStatus("error", `${issues.length} integrity problem(s)`);
+    const problemCount = issues.length + report.failures.length;
+    this.updateStatus("error", `${problemCount} integrity problem(s)`);
+    this.finishActiveNotice(`E2EE Sync: found ${problemCount} integrity problem(s).`, 6e3);
     new IntegrityReportModal(
       this.app,
       report.hashMismatch,
@@ -3456,25 +3684,54 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       report.failures.map((f) => `${f.path} \u2014 ${f.error}`),
       async (repair) => {
         if (!repair) return;
+        if (this.engine.isBusy) {
+          new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+          return;
+        }
+        this.activeNotice = new import_obsidian4.Notice("E2EE Sync: repairing damaged files\u2026", 0);
         this.updateStatus("syncing", "repairing\u2026");
-        const { repaired, skipped } = await this.engine.repairPaths(issues);
-        this.updateStatus(repaired.length > 0 ? "synced" : "error");
-        new import_obsidian4.Notice(
-          `E2EE Sync: repaired ${repaired.length} file(s) from local copies` + (skipped.length > 0 ? `; ${skipped.length} skipped (no intact local copy: ${skipped.slice(0, 3).join(", ")}\u2026)` : "."),
-          12e3
-        );
+        try {
+          const { repaired, skipped } = await this.engine.repairPaths(issues);
+          this.updateStatus(
+            repaired.length > 0 && skipped.length === 0 ? "synced" : "error",
+            skipped.length > 0 ? `${skipped.length} repair(s) skipped` : void 0
+          );
+          this.finishActiveNotice(
+            `E2EE Sync: repaired ${repaired.length} file(s) from local copies` + (skipped.length > 0 ? `; ${skipped.length} skipped (no intact local copy: ${skipped.slice(0, 3).join(", ")}\u2026)` : "."),
+            skipped.length > 0 ? 8e3 : 4e3
+          );
+        } catch (error) {
+          const msg = errorMessage(error);
+          this.updateStatus("error", msg);
+          this.finishActiveNotice(`E2EE Sync: repair failed \u2014 ${msg}`, 7e3);
+        }
       }
     ).open();
   }
   /** Ask for the password when session-only mode has nothing in memory. */
-  promptForSessionPassword() {
-    if (this.settings.rememberEncryptionPassword || this.sessionPassword) return;
+  promptForSessionPassword(interactive = false) {
+    if (this.settings.rememberEncryptionPassword) {
+      if (interactive) {
+        new import_obsidian4.Notice("E2EE Sync: password persistence is enabled in settings.", 4e3);
+      }
+      return;
+    }
+    if (this.sessionPassword) {
+      if (interactive) {
+        new import_obsidian4.Notice("E2EE Sync: session password is already unlocked.", 4e3);
+      }
+      return;
+    }
     new PasswordPromptModal(this.app, (password) => {
       if (!password) {
         this.updateStatus("error", "E2EE password not entered (session-only mode)");
+        if (interactive) {
+          new import_obsidian4.Notice("E2EE Sync: unlock cancelled \u2014 enter password to sync.", 4e3);
+        }
         return;
       }
       this.sessionPassword = password;
+      new import_obsidian4.Notice("E2EE Sync: session unlocked \u2014 starting sync\u2026", 3500);
       this.setAutoSync(this.settings.autoSyncMinutes);
       this.engine.requestSync();
     }).open();
@@ -3484,23 +3741,46 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
    * every live file. The engine reports the dry-run count into the dialog.
    */
   async runRestoreFromServer() {
+    var _a;
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
       new import_obsidian4.Notice("E2EE Sync: configure the plugin before restoring.", 6e3);
       return;
     }
+    if (this.engine.isBusy) {
+      new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      return;
+    }
+    this.lastErrorNotice = "";
+    this.activeNotice = new import_obsidian4.Notice("E2EE Sync: fetching server index\u2026", 0);
     this.updateStatus("syncing", "preparing restore\u2026");
-    const result = await this.engine.restoreFromServer(
-      async (liveCount) => confirmDialog(
+    let cancelled = false;
+    const result = await this.engine.restoreFromServer(async (liveCount) => {
+      this.clearActiveNotice();
+      const ok = await confirmDialog(
         this.app,
         "E2EE Sync: restore from server?",
         `The server holds ${liveCount} file(s). This wipes this device's sync journal and re-downloads everything from scratch. Local files are never deleted \u2014 files that already exist are overwritten with the server copy, and files the server does not have stay where they are. Use this on a new or broken device.`,
         "Restore now"
-      )
-    );
-    if (!result) return;
-    new import_obsidian4.Notice(
+      );
+      if (ok) {
+        this.activeNotice = new import_obsidian4.Notice(`E2EE Sync: restoring ${liveCount} file(s)\u2026`, 0);
+      } else {
+        cancelled = true;
+      }
+      return ok;
+    });
+    if (!result) {
+      if (cancelled) {
+        this.finishActiveNotice("E2EE Sync: restore cancelled.", 3500);
+      } else {
+        const err = (_a = this.lastErrorSummary) != null ? _a : "restore failed \u2014 check connection and settings.";
+        this.finishActiveNotice(`E2EE Sync: ${err}`, 7e3);
+      }
+      return;
+    }
+    this.finishActiveNotice(
       `E2EE Sync: restore finished \u2014 ${result.pulled} file(s) downloaded` + (result.failures > 0 ? `, ${result.failures} failed.` : "."),
-      1e4
+      result.failures > 0 ? 7e3 : 4e3
     );
   }
   /** (Re)install the periodic sync timer; minutes <= 0 disables it. */
@@ -3577,8 +3857,13 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     const text = formatProgress(progress);
     if (this.statusBarEl) this.statusBarEl.setText(`E2EE Sync: ${text}`);
     if (this.ribbonEl) this.ribbonEl.setAttribute("aria-label", `E2EE Sync: ${text}`);
+    if (this.activeNotice) this.activeNotice.setMessage(`E2EE Sync: ${text}`);
+  }
+  formatTime(date) {
+    return date.toTimeString().slice(0, 5);
   }
   updateStatus(status, message) {
+    this.currentStatus = status;
     const icons = {
       idle: "refresh-cw",
       syncing: "refresh-cw",
@@ -3586,27 +3871,40 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       error: "alert-triangle",
       offline: "cloud-off"
     };
+    if (status === "synced") {
+      this.lastSyncedAt = /* @__PURE__ */ new Date();
+      this.lastErrorSummary = null;
+      this.lastErrorNotice = "";
+    } else if ((status === "error" || status === "offline") && message) {
+      this.lastErrorSummary = message;
+    }
+    const syncedTime = this.lastSyncedAt ? this.formatTime(this.lastSyncedAt) : null;
     const labels = {
       idle: "idle",
       syncing: "syncing\u2026",
-      synced: "synced",
+      synced: syncedTime ? `synced ${syncedTime}` : "synced",
       error: "error",
       offline: "offline"
     };
+    const tooltip = message ? `E2EE Sync: ${message}` : status === "synced" && syncedTime ? `E2EE Sync: last synced at ${syncedTime}` : this.lastErrorSummary && status !== "syncing" ? `E2EE Sync: ${labels[status]} (last error: ${this.lastErrorSummary})` : `E2EE Sync: ${labels[status]}`;
     if (this.ribbonEl) {
       (0, import_obsidian4.setIcon)(this.ribbonEl, icons[status]);
       this.ribbonEl.className = `clickable-icon ribbon-clickable e2ee-ribbon-${status}`;
-      this.ribbonEl.setAttribute("aria-label", `E2EE Sync: ${message != null ? message : labels[status]}`);
+      this.ribbonEl.setAttribute("aria-label", tooltip);
+      this.ribbonEl.setAttribute("title", tooltip);
     }
     if (this.statusBarEl) {
       this.statusBarEl.setText(`E2EE Sync: ${labels[status]}`);
       this.statusBarEl.className = `status-bar-item e2ee-${status}`;
-      if (message) this.statusBarEl.setAttribute("aria-label", message);
+      this.statusBarEl.setAttribute("aria-label", tooltip);
+      this.statusBarEl.setAttribute("title", tooltip);
     }
-    if ((status === "error" || status === "offline") && message && message !== this.lastErrorNotice) {
+    if ((status === "error" || status === "offline") && message && !this.activeNotice && message !== this.lastErrorNotice) {
       this.lastErrorNotice = message;
-      new import_obsidian4.Notice(`E2EE Sync: ${message}`, 8e3);
+      new import_obsidian4.Notice(`E2EE Sync: ${message}`, 7e3);
     }
-    if (status === "syncing") this.lastErrorNotice = "";
+    for (const listener of this.statusListeners) {
+      listener(status);
+    }
   }
 };
