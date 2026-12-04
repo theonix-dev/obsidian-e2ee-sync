@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.9] — 2026-12-05
+
+### Added
+
+- **Progressive disclosure in Settings (`Advanced` sub-page).** Primary settings stay focused on **Connection & Sync**, while rarely used/experimental options (`rememberEncryptionPassword`, `wifiOnly`, `ignorePatterns`, `enableMarkdownAutoMerge`, `configSync.*`) live in an **Advanced** sub-page (`configSync` sub-toggles appear only when enabled).
+- **Conflict diff preview & device onboarding.** `ConflictModal` displays file sizes, timestamps, and a compact line diff for text/Markdown files; **Advanced** adds `Copy setup` / `Import setup` (`e2ee-sync-v1:...` codes), **Verify integrity** / **Restore from server** buttons, and a **Recent sync activity** log.
+- **Resumable parallel chunked uploads & locked remote-change probe.** Large-file uploads resume across interrupted cycles via `pendingUpload` + `/api/upload/status` and upload chunks in a 4-way pool; session-only locked mode reports pending remote change counts on Status Bar / Ribbon.
+- **Server version history & multi-vault isolation (`server.js`).** Retains up to `MAX_FILE_VERSIONS` encrypted snapshots per path (`GET /api/versions`, `POST /api/restore-version`) and supports isolated per-token vaults via `VAULT_TOKENS`.
+
+### Fixed
+
+- **UX & signal/noise polish.** Fixed the missing-password notice on manual sync, renamed `"Force full sync"` command to `"Sync now"`, eliminated secret input blur/click save races, routed background auto-merges silently to Status Bar, and removed unused CSS/exports/server helpers.
+
 ## [0.3.8] — 2026-12-04
 
 ### Fixed
