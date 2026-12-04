@@ -350,14 +350,18 @@ export default class E2eeSyncPlugin extends Plugin {
 
     this.addCommand({
       id: 'force-full-sync',
-      name: 'Force full sync',
+      name: 'Sync now',
       callback: () => this.requestManualSync(),
     });
 
     this.addCommand({
       id: 'enter-session-password',
       name: 'Enter the E2EE password for this session',
-      callback: () => this.promptForSessionPassword(true),
+      checkCallback: (checking) => {
+        if (this.settings.rememberEncryptionPassword || this.sessionPassword) return false;
+        if (!checking) this.promptForSessionPassword(true);
+        return true;
+      },
     });
 
     this.addCommand({
@@ -516,7 +520,11 @@ export default class E2eeSyncPlugin extends Plugin {
       return;
     }
     if (!this.effectivePassword) {
-      this.promptForSessionPassword(true);
+      if (this.settings.rememberEncryptionPassword) {
+        new Notice('E2EE Sync: set your E2EE password in plugin settings first.', 6000);
+      } else {
+        this.promptForSessionPassword(true);
+      }
       return;
     }
     if (this.engine.isBusy) {
@@ -877,6 +885,3 @@ export default class E2eeSyncPlugin extends Plugin {
     }
   }
 }
-
-// Re-export for convenience in dev tools / future tests.
-export { errorMessage };

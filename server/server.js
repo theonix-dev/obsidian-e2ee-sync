@@ -211,7 +211,6 @@ function persistJson(filePath, data) {
     .catch((err) => console.error(`[warn] failed to persist ${path.basename(filePath)}: ${err.message}`));
   return persistChain;
 }
-const persistMeta = () => persistJson(META_PATH, meta);
 const persistIndex = () => persistJson(INDEX_PATH, Object.fromEntries(index));
 
 /**
@@ -591,7 +590,7 @@ async function handleUploadCommit(req, res, url) {
       await fsp.unlink(tmp).catch(() => {});
       throw err;
     }
-    totalSize = await (await fsp.stat(tmp)).size;
+    totalSize = (await fsp.stat(tmp)).size;
     blobHash = hasher.digest('hex');
     if (totalSize > record.totalBytes || totalSize > MAX_FILE_BYTES) {
       await fsp.unlink(tmp).catch(() => {});

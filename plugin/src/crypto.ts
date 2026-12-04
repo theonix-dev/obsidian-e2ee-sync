@@ -73,8 +73,6 @@ export const CHUNK_INDEX_SINGLE = 0xffffffff;
 /** Largest per-file version counter the wire format can carry safely in JS. */
 export const MAX_VERSION = Number.MAX_SAFE_INTEGER;
 
-export const PACKET_HEADER_BYTES = SALT_BYTES + IV_BYTES; // v1/v2 layouts
-
 export class CryptoError extends Error {
   constructor(message: string) {
     super(message);

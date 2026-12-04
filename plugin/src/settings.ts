@@ -15,29 +15,32 @@ import type E2eeSyncPlugin from './main';
 import { errorMessage, validateServerUrl } from './util';
 
 const INTRO_TEXT =
-  'Files are encrypted on this device (AES-256-GCM, PBKDF2-derived key) before they are uploaded. ' +
-  'The server only ever stores ciphertext. File contents never leave this device unencrypted — ' +
-  'but note that file paths, sizes and timestamps are visible to the server.';
+  'Files are encrypted on this device before upload; file paths, sizes, and timestamps remain visible to the server.';
 
 export class E2eeSyncSettingTab extends PluginSettingTab {
   private isTestingConnection = false;
   private testConnBtn: HTMLButtonElement | null = null;
   private syncNowBtn: HTMLButtonElement | null = null;
+  private pendingSave: Promise<void> = Promise.resolve();
 
   constructor(app: App, private readonly plugin: E2eeSyncPlugin) {
     super(app, plugin);
+  }
+
+  private enqueueSave(task: () => Promise<void>): void {
+    this.pendingSave = this.pendingSave.then(task, task);
   }
 
   getSettingDefinitions(): SettingDefinitionItem[] {
     return [
       {
         type: 'group',
-        heading: 'E2EE Vault Sync',
+        heading: 'Connection & Sync',
         items: [
-          { name: 'How it works', desc: INTRO_TEXT },
+          { name: 'End-to-end encryption', desc: INTRO_TEXT },
           {
             name: 'Server URL',
-            desc: 'Base URL of your sync server, e.g. https://sync.example.com. HTTPS is required for remote hosts.',
+            desc: 'Base URL of your sync server (HTTPS required for remote hosts).',
             control: {
               type: 'text',
               key: 'serverUrl',
@@ -47,7 +50,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
           },
           {
             name: 'API token',
-            desc: 'Bearer token configured on the server (AUTH_TOKEN).',
+            desc: 'Bearer token configured on your server.',
             render: (setting) => {
               this.renderSecretInput(setting, {
                 key: 'apiToken',
@@ -58,10 +61,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
           },
           {
             name: 'E2EE password',
-            desc:
-              'Derives the encryption key (PBKDF2, 210 000 iterations). Never sent to the server. All devices ' +
-              'syncing this vault must use the same password — changing it starts a streamed key rotation ' +
-              '(every file is re-encrypted and re-uploaded; other devices are prompted for the new password).',
+            desc: 'Never sent to the server. All devices must use the same password; changing it re-encrypts remote files.',
             render: (setting) => {
               this.renderSecretInput(setting, {
                 key: 'encryptionPassword',
@@ -71,19 +71,8 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
             },
           },
           {
-            name: 'Keep the E2EE password on this device',
-            desc:
-              'When on (default), the password is stored in this plugin\u2019s data.json inside your vault. ' +
-              'Turn it off if the vault is backed up to a cloud you do not fully trust: the password is then ' +
-              'kept in memory only and re-asked after each app restart. The API token remains stored either way.',
-            control: {
-              type: 'toggle',
-              key: 'rememberEncryptionPassword',
-            },
-          },
-          {
             name: 'Auto-sync interval (minutes)',
-            desc: 'Sync automatically every N minutes (1–1440). 0 disables periodic sync.',
+            desc: 'Sync automatically every N minutes (1–1440). Set 0 to disable.',
             control: {
               type: 'number',
               key: 'autoSyncMinutes',
@@ -99,139 +88,153 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
             },
           },
           {
-            name: 'Ignore patterns',
-            desc:
-              'One glob per line — these paths never sync and are never deleted from the server: ' +
-              '"private/" (a folder at any depth), "*.bak", "notes/draft.md". Patterns with a slash are ' +
-              'anchored to the vault root; "*" and "?" stay inside one folder level, "**" crosses them. ' +
-              'A .syncignore file in the vault root is merged with this list.',
-            control: {
-              type: 'textarea',
-              key: 'ignorePatterns',
-              placeholder: 'private/\n*.bak',
-            },
-          },
-          {
-            name: 'Auto-merge Markdown conflicts',
-            desc:
-              'EXPERIMENTAL, off by default. When two devices edit different parts of the same note, ' +
-              'the changes are merged automatically instead of keeping both copies (overlapping edits ' +
-              'still keep both). Trade-off: to compute a merge this device stores a plaintext copy of ' +
-              'the last synced state of every .md note in the plugin\u2019s data.json — unencrypted at rest ' +
-              'inside your vault (the notes themselves are plaintext there too, but tools that read ' +
-              'data.json would see note content even if the notes were moved elsewhere).',
-            control: {
-              type: 'toggle',
-              key: 'enableMarkdownAutoMerge',
-            },
-          },
-          {
-            name: 'Sync hidden configuration (experimental)',
-            desc:
-              'Syncs allowlisted files from the vault\u2019s configuration folder (the folder ' +
-              'Vault#configDir points to \u2014 not a hardcoded name) through a separate "config/" namespace ' +
-              '(same encryption, separate journal section). Default groups: appearance.json, app.json, ' +
-              'hotkeys.json, snippets/, themes/ and plugin code (main.js, manifest.json, styles.css). ' +
-              'plugins/<id>/data.json and workspace.json stay device-local unless you opt in — they can ' +
-              'propagate secrets or per-device UI state between machines.',
-            control: {
-              type: 'toggle',
-              key: 'configSync.enabled',
-            },
-          },
-          {
-            name: 'appearance.json',
-            desc: 'Theme selection and appearance settings.',
-            control: { type: 'toggle', key: 'configSync.appearance' },
-          },
-          {
-            name: 'app.json',
-            desc: 'Core app settings (editor behaviour, attachment folder…).',
-            control: { type: 'toggle', key: 'configSync.app' },
-          },
-          {
-            name: 'hotkeys.json',
-            desc: 'Custom keyboard shortcuts.',
-            control: { type: 'toggle', key: 'configSync.hotkeys' },
-          },
-          {
-            name: 'snippets/',
-            desc: 'CSS snippets.',
-            control: { type: 'toggle', key: 'configSync.snippets' },
-          },
-          {
-            name: 'themes/',
-            desc: 'Installed themes.',
-            control: { type: 'toggle', key: 'configSync.themes' },
-          },
-          {
-            name: 'Plugin code (main.js / manifest.json / styles.css)',
-            desc: 'Installed community plugin bundles — lets a new device skip re-downloading plugins.',
-            control: { type: 'toggle', key: 'configSync.pluginCode' },
-          },
-          {
-            name: 'Plugin data (plugins/<id>/data.json)',
-            desc: 'CAUTION: plugin settings may contain tokens/secrets and are not designed to merge ' +
-              'across devices. Off by default.',
-            control: { type: 'toggle', key: 'configSync.pluginData' },
-          },
-          {
-            name: 'workspace.json',
-            desc: 'CAUTION: open tabs and layout are per-device by design. Off by default.',
-            control: { type: 'toggle', key: 'configSync.workspace' },
-          },
-          {
-            name: 'Sync only on Wi-Fi (skip metered)',
-            desc:
-              'Skips automatic syncs while the device reports a metered connection (cellular, or the ' +
-              'OS Data Saver enabled). Manual syncs always run. Platform support: Android’s WebView ' +
-              'reports the connection type; iOS does not expose it at all — there this toggle has no ' +
-              'effect and sync proceeds (the plugin will not pretend to know).',
-            control: {
-              type: 'toggle',
-              key: 'wifiOnly',
-            },
-          },
-          {
-            name: 'Test connection',
-            desc: 'Checks reachability, the API token and key derivation (GET /api/index).',
+            name: 'Actions',
+            desc: 'Verify your server connection or start a sync now.',
             render: (setting) => {
               setting.addButton((btn) => {
                 btn.setButtonText('Test connection').onClick(() => {
                   void this.runConnectionTest();
                 });
                 this.testConnBtn = btn.buttonEl;
-                this.refreshActionButtons();
               });
-              return () => {
-                this.testConnBtn = null;
-              };
-            },
-          },
-          {
-            name: 'Sync now',
-            desc: 'Run a full synchronization cycle immediately.',
-            render: (setting) => {
               setting.addButton((btn) => {
-                btn.setButtonText('Sync now').onClick(() => {
-                  this.plugin.requestManualSync();
-                });
+                btn
+                  .setButtonText('Sync now')
+                  .setCta()
+                  .onClick(() => {
+                    void this.pendingSave.then(() => {
+                      this.plugin.requestManualSync();
+                    });
+                  });
                 this.syncNowBtn = btn.buttonEl;
-                this.refreshActionButtons();
               });
+              this.refreshActionButtons();
               const unsub = this.plugin.onStatusChange(() => this.refreshActionButtons());
               return () => {
                 unsub();
+                this.testConnBtn = null;
                 this.syncNowBtn = null;
               };
             },
           },
+        ],
+      },
+      {
+        type: 'page',
+        name: 'Advanced',
+        desc: 'Session password, Wi-Fi only, ignore patterns, auto-merge, and hidden config sync.',
+        items: [
           {
-            name: 'Sync journal',
-            desc:
-              'This device remembers the last synced state of every file in its plugin data. Conflicts keep both ' +
-              `versions: the remote one keeps the original name, the local one is copied to "name_conflict_<timestamp>". ` +
-              `The ${this.app.vault.configDir}/ and .trash/ folders are never synchronized.`,
+            type: 'group',
+            heading: 'Security & Network',
+            items: [
+              {
+                name: 'Keep E2EE password on this device',
+                desc: 'When off, the password stays in memory only and is asked again after each restart.',
+                control: {
+                  type: 'toggle',
+                  key: 'rememberEncryptionPassword',
+                },
+              },
+              {
+                name: 'Sync only on Wi-Fi',
+                desc: 'Skip automatic syncs on metered connections (supported on Android; manual syncs always run).',
+                control: {
+                  type: 'toggle',
+                  key: 'wifiOnly',
+                },
+              },
+            ],
+          },
+          {
+            type: 'group',
+            heading: 'Exclusions & Conflicts',
+            items: [
+              {
+                name: 'Ignore patterns',
+                desc: 'One glob per line (merged with .syncignore). Ignored paths never sync or delete.',
+                control: {
+                  type: 'textarea',
+                  key: 'ignorePatterns',
+                  placeholder: 'private/\n*.bak',
+                },
+              },
+              {
+                name: 'Auto-merge Markdown conflicts',
+                desc: 'Experimental: merges non-overlapping edits automatically (stores last synced note text in plugin data).',
+                control: {
+                  type: 'toggle',
+                  key: 'enableMarkdownAutoMerge',
+                },
+              },
+              {
+                name: 'Conflicts & exclusions',
+                desc:
+                  'Unmerged conflicts keep both copies. ' +
+                  `The ${this.app.vault.configDir}/ and .trash/ folders are excluded unless enabled below.`,
+              },
+            ],
+          },
+          {
+            type: 'group',
+            heading: 'Hidden Configuration Sync (experimental)',
+            items: [
+              {
+                name: 'Sync hidden configuration',
+                desc: `Sync selected settings, themes, and plugins from ${this.app.vault.configDir}/.`,
+                control: {
+                  type: 'toggle',
+                  key: 'configSync.enabled',
+                },
+              },
+            ],
+          },
+          {
+            type: 'group',
+            heading: 'Synced configuration items',
+            visible: () => this.plugin.settings.configSync.enabled,
+            items: [
+              {
+                name: 'appearance.json',
+                desc: 'Theme selection and appearance settings.',
+                control: { type: 'toggle', key: 'configSync.appearance' },
+              },
+              {
+                name: 'app.json',
+                desc: 'Core app settings.',
+                control: { type: 'toggle', key: 'configSync.app' },
+              },
+              {
+                name: 'hotkeys.json',
+                desc: 'Custom keyboard shortcuts.',
+                control: { type: 'toggle', key: 'configSync.hotkeys' },
+              },
+              {
+                name: 'snippets/',
+                desc: 'CSS snippets.',
+                control: { type: 'toggle', key: 'configSync.snippets' },
+              },
+              {
+                name: 'themes/',
+                desc: 'Installed themes.',
+                control: { type: 'toggle', key: 'configSync.themes' },
+              },
+              {
+                name: 'Plugin code',
+                desc: 'Installed plugin bundles (main.js, manifest.json, styles.css).',
+                control: { type: 'toggle', key: 'configSync.pluginCode' },
+              },
+              {
+                name: 'Plugin data (plugins/<id>/data.json)',
+                desc: 'Caution: may contain device-local tokens or secrets. Off by default.',
+                control: { type: 'toggle', key: 'configSync.pluginData' },
+              },
+              {
+                name: 'workspace.json',
+                desc: 'Caution: open tabs and layout are per-device. Off by default.',
+                control: { type: 'toggle', key: 'configSync.workspace' },
+              },
+            ],
           },
         ],
       },
@@ -252,7 +255,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
       inputEl.spellcheck = false;
       text.setPlaceholder(opts.placeholder).setValue(opts.value);
       inputEl.addEventListener('change', () => {
-        void this.setControlValue(opts.key, text.getValue());
+        this.enqueueSave(() => this.setControlValue(opts.key, text.getValue()));
       });
     });
     setting.addExtraButton((btn) => {
@@ -291,7 +294,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
       } else {
         this.testConnBtn.disabled = false;
         this.testConnBtn.textContent = 'Test connection';
-        this.testConnBtn.setAttribute('aria-label', 'Checks reachability, the API token and key derivation.');
+        this.testConnBtn.setAttribute('aria-label', 'Verify server reachability, API token, and password.');
         this.testConnBtn.title = '';
       }
     }
@@ -339,6 +342,9 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
       if (nested) {
         nested[field] = value;
         await plugin.saveSettings();
+        if (key === 'configSync.enabled') {
+          this.update();
+        }
       }
       return;
     }
@@ -390,6 +396,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
   }
 
   private async runConnectionTest(): Promise<void> {
+    await this.pendingSave;
     if (this.isTestingConnection) return;
 
     const s = this.plugin.settings;

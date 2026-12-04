@@ -813,12 +813,11 @@ export class SyncEngine {
       this.ctx.setStatus(summary.failures.length === 0 ? 'synced' : 'error',
         summary.failures.length === 0 ? undefined : `${summary.failures.length} file(s) failed`);
 
-      if (!this.runInteractive && (summary.conflicts > 0 || summary.merged > 0 || summary.skipped > 0 || summary.failures.length > 0)) {
+      if (!this.runInteractive && (summary.conflicts > 0 || summary.skipped > 0 || summary.failures.length > 0)) {
         const parts = [
           `${summary.pushed} pushed`,
           `${summary.pulled} pulled`,
           `${summary.conflicts} conflicts`,
-          ...(summary.merged > 0 ? [`${summary.merged} auto-merged`] : []),
           ...(summary.skipped > 0 ? [`${summary.skipped} skipped`] : []),
           `${summary.deletedLocal + summary.deletedRemote} deletions`,
         ];
@@ -1007,7 +1006,7 @@ export class SyncEngine {
     await this.runPool(downloads, 3, runOp);
     this.progressState = null;
 
-    if (summary.failures.length > 0) {
+    if (summary.failures.length > 0 && !this.runInteractive) {
       const first = summary.failures[0];
       this.ctx.notify(
         `E2EE Sync: ${summary.failures.length} file(s) failed. First: ${first.path} — ${first.error}`,
@@ -1399,7 +1398,9 @@ export class SyncEngine {
     this.markJournalDirty();
 
     summary.merged++;
-    this.ctx.notify(`Conflict in ${op.path} resolved by Markdown auto-merge.`, 6000);
+    if (this.runInteractive) {
+      this.ctx.notify(`Conflict in ${op.path} resolved by Markdown auto-merge.`, 6000);
+    }
     return true;
   }
 
