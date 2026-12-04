@@ -40,3 +40,55 @@
 .e2ee-password-row input {
   flex: 1;
 }
+
+/* Conflict diff preview */
+
+.e2ee-diff-box {
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-bottom: 12px;
+  background: var(--background-secondary);
+}
+
+.e2ee-diff-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.e2ee-diff-add {
+  color: var(--text-success, #4caf50);
+}
+
+.e2ee-diff-del {
+  color: var(--text-error, #e53935);
+}
+
+.e2ee-diff-ctx {
+  color: var(--text-muted);
+}
+
+/* Recent sync activity log */
+
+.e2ee-sync-log {
+  max-height: 180px;
+  overflow: auto;
+  font-size: var(--font-ui-smaller);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--background-secondary);
+}
+
+.e2ee-sync-log-row {
+  padding: 2px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.e2ee-sync-log-row:last-child {
+  border-bottom: none;
+}

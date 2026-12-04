@@ -11,7 +11,7 @@
 import { Modal, Notice, Plugin, TFile, setIcon } from 'obsidian';
 import type { App } from 'obsidian';
 import { SyncEngine, canonicalPath } from './syncEngine';
-import type { ConflictResolution, SyncSummary } from './syncEngine';
+import type { ConflictInfo, ConflictResolution, SyncSummary } from './syncEngine';
 import { currentConnectionInfo, isAutoSyncAllowed } from './connection';
 import { E2eeSyncSettingTab } from './settings';
 import { DEFAULT_CONFIG_SYNC, DEFAULT_SETTINGS } from './types';
@@ -170,11 +170,12 @@ class IntegrityReportModal extends Modal {
   }
 }
 
-/** IMP-2: per-conflict decision modal. Esc/backdrop = keep both (old default). */
+/** IMP-2: per-conflict decision modal with diff/metadata preview. Esc/backdrop = keep both. */
 class ConflictModal extends Modal {
   constructor(
     app: App,
     private readonly path: string,
+    private readonly info: ConflictInfo | undefined,
     private readonly onSubmit: (choice: ConflictResolution | null) => void,
   ) {
     super(app);
@@ -194,6 +195,24 @@ class ConflictModal extends Modal {
         `This device and the server both changed "${this.path}". ` +
         'Choose which version to keep — the other one will not survive this choice.',
     });
+    if (this.info) {
+      const fmtTime = (ms?: number) => (ms ? new Date(ms).toLocaleString() : 'unknown');
+      const fmtSize = (b?: number) => (b !== undefined ? `${b} B` : '?');
+      this.contentEl.createEl('p', {
+        text: `Local: ${fmtSize(this.info.localSize)} (${fmtTime(this.info.localMtime)}) · Server: ${fmtSize(this.info.remoteSize)} (${fmtTime(this.info.remoteMtime)})`,
+        cls: 'setting-item-description',
+      });
+      if (this.info.diffLines && this.info.diffLines.length > 0) {
+        const box = this.contentEl.createDiv({ cls: 'e2ee-diff-box' });
+        for (const line of this.info.diffLines) {
+          const prefix = line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  ';
+          box.createDiv({
+            text: prefix + line.text,
+            cls: `e2ee-diff-line e2ee-diff-${line.kind}`,
+          });
+        }
+      }
+    }
     const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
     const button = (text: string, cls: string, choice: ConflictResolution | null, confirm = false) => {
       const b = row.createEl('button', { text, cls: confirm ? 'mod-cta' : cls });
@@ -221,6 +240,12 @@ class ConflictModal extends Modal {
   }
 }
 
+export interface SyncLogEntry {
+  time: string;
+  status: SyncStatus;
+  summary: string;
+}
+
 export default class E2eeSyncPlugin extends Plugin {
   settings: PluginSettings = { ...DEFAULT_SETTINGS };
   journal: Record<string, SyncRecord> = {};
@@ -241,6 +266,17 @@ export default class E2eeSyncPlugin extends Plugin {
   private currentStatus: SyncStatus = 'idle';
   private activeNotice: Notice | null = null;
   private readonly statusListeners = new Set<(status: SyncStatus) => void>();
+  private readonly syncLog: SyncLogEntry[] = [];
+
+  getSyncLog(): readonly SyncLogEntry[] {
+    return this.syncLog;
+  }
+
+  private pushSyncLog(status: SyncStatus, summary: string): void {
+    const time = this.formatTime(new Date());
+    this.syncLog.unshift({ time, status, summary });
+    if (this.syncLog.length > 20) this.syncLog.length = 20;
+  }
 
   get isSyncing(): boolean {
     return this.engine?.isBusy || this.currentStatus === 'syncing';
@@ -332,9 +368,9 @@ export default class E2eeSyncPlugin extends Plugin {
         }
         await this.saveSettings();
       },
-      resolveConflict: (path) =>
+      resolveConflict: (path, info) =>
         new Promise<ConflictResolution | null>((resolve) => {
-          new ConflictModal(this.app, path, resolve).open();
+          new ConflictModal(this.app, path, info, resolve).open();
         }),
       setProgress: (progress) => this.showProgress(progress),
     });
@@ -591,7 +627,7 @@ export default class E2eeSyncPlugin extends Plugin {
   }
 
   /** PROB-10: verify every remote entry (hash + decryptability), offer repair. */
-  private async runIntegrityCheck(): Promise<void> {
+  async runIntegrityCheck(): Promise<void> {
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
       new Notice('E2EE Sync: configure the plugin before verifying integrity.', 6000);
       return;
@@ -690,7 +726,7 @@ export default class E2eeSyncPlugin extends Plugin {
    * IMP-4: explicit fresh-clone path — wipe this device's journal and pull
    * every live file. The engine reports the dry-run count into the dialog.
    */
-  private async runRestoreFromServer(): Promise<void> {
+  async runRestoreFromServer(): Promise<void> {
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
       new Notice('E2EE Sync: configure the plugin before restoring.', 6000);
       return;
@@ -839,8 +875,10 @@ export default class E2eeSyncPlugin extends Plugin {
       this.lastSyncedAt = new Date();
       this.lastErrorSummary = null;
       this.lastErrorNotice = '';
+      this.pushSyncLog(status, message ?? 'Synced');
     } else if ((status === 'error' || status === 'offline') && message) {
       this.lastErrorSummary = message;
+      this.pushSyncLog(status, message);
     }
 
     const syncedTime = this.lastSyncedAt ? this.formatTime(this.lastSyncedAt) : null;

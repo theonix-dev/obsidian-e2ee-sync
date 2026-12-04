@@ -1113,6 +1113,89 @@ function validateServerUrl(url) {
   }
   return null;
 }
+var PROFILE_PREFIX = "e2ee-sync-v1:";
+function encodeConnectionProfile(profile) {
+  const payload = JSON.stringify({
+    v: 1,
+    serverUrl: profile.serverUrl.trim(),
+    apiToken: profile.apiToken.trim()
+  });
+  const bytes = new TextEncoder().encode(payload);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return PROFILE_PREFIX + btoa(bin);
+}
+function decodeConnectionProfile(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(PROFILE_PREFIX)) {
+    throw new Error('Invalid setup code \u2014 expected an "e2ee-sync-v1:..." string.');
+  }
+  let parsed;
+  try {
+    const bin = atob(trimmed.slice(PROFILE_PREFIX.length));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    parsed = JSON.parse(new TextDecoder().decode(bytes));
+  } catch (e) {
+    throw new Error("Could not decode setup code \u2014 check that the full string was pasted.");
+  }
+  const serverUrl = typeof parsed.serverUrl === "string" ? parsed.serverUrl.trim() : "";
+  const apiToken = typeof parsed.apiToken === "string" ? parsed.apiToken.trim() : "";
+  if (!serverUrl || !apiToken) {
+    throw new Error("Setup code is missing Server URL or API token.");
+  }
+  const urlProblem = validateServerUrl(serverUrl);
+  if (urlProblem) throw new Error(urlProblem);
+  return { serverUrl, apiToken };
+}
+function computeLineDiff(remoteText, localText, maxLines = 60) {
+  const a = remoteText.replace(/\r\n/g, "\n").split("\n");
+  const b = localText.replace(/\r\n/g, "\n").split("\n");
+  if (a.length * b.length > 2e5) {
+    return [
+      { kind: "del", text: `[remote: ${a.length} lines]` },
+      { kind: "add", text: `[local: ${b.length} lines]` }
+    ];
+  }
+  const n = a.length;
+  const m = b.length;
+  const dp = new Int32Array((n + 1) * (m + 1));
+  const w = m + 1;
+  for (let i2 = n - 1; i2 >= 0; i2--) {
+    for (let j2 = m - 1; j2 >= 0; j2--) {
+      dp[i2 * w + j2] = a[i2] === b[j2] ? dp[(i2 + 1) * w + (j2 + 1)] + 1 : Math.max(dp[(i2 + 1) * w + j2], dp[i2 * w + (j2 + 1)]);
+    }
+  }
+  const raw = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      raw.push({ kind: "ctx", text: a[i] });
+      i++;
+      j++;
+    } else if (dp[(i + 1) * w + j] >= dp[i * w + (j + 1)]) {
+      raw.push({ kind: "del", text: a[i] });
+      i++;
+    } else {
+      raw.push({ kind: "add", text: b[j] });
+      j++;
+    }
+  }
+  while (i < n) raw.push({ kind: "del", text: a[i++] });
+  while (j < m) raw.push({ kind: "add", text: b[j++] });
+  const keep = new Uint8Array(raw.length);
+  for (let k = 0; k < raw.length; k++) {
+    if (raw[k].kind !== "ctx") {
+      if (k > 0) keep[k - 1] = 1;
+      keep[k] = 1;
+      if (k + 1 < raw.length) keep[k + 1] = 1;
+    }
+  }
+  const compact = raw.filter((_, idx) => keep[idx] === 1);
+  if (compact.length <= maxLines) return compact;
+  return [...compact.slice(0, maxLines), { kind: "ctx", text: `\u2026 (${compact.length - maxLines} more diff lines)` }];
+}
 
 // src/syncEngine.ts
 var DEBOUNCE_MS = 2500;
@@ -2079,19 +2162,46 @@ var _SyncEngine = class _SyncEngine {
    * (UI-storm guard); prompts are serialized so the upload pool can never
    * stack two modals. Null (Esc) resolves to keep-both.
    */
-  askConflictResolution(path) {
+  askConflictResolution(path, info) {
     const ask = this.ctx.resolveConflict;
     if (!ask) return Promise.resolve("both");
     if (!this.runInteractive && this.conflictsAsked >= CONFLICT_PROMPT_LIMIT) {
       return Promise.resolve("both");
     }
     this.conflictsAsked++;
-    const run = this.conflictPromptChain.then(() => ask(path));
+    const run = this.conflictPromptChain.then(() => ask(path, info));
     this.conflictPromptChain = run.then(
       () => void 0,
       () => void 0
     );
     return run;
+  }
+  /** Build metadata + optional line diff for the interactive conflict modal. */
+  async buildConflictInfo(op, local, setup) {
+    var _a, _b, _c;
+    const info = {
+      path: op.path,
+      localMtime: local.stat.mtime,
+      localSize: local.stat.size,
+      remoteMtime: (_a = op.remote) == null ? void 0 : _a.mtime,
+      remoteSize: (_b = op.remote) == null ? void 0 : _b.size
+    };
+    const isText = /\.(md|txt|json|css|ya?ml|csv)$/i.test(op.path);
+    const maxPreviewBytes = 256 * 1024;
+    if (!isText || !op.remote || op.remote.size > maxPreviewBytes || local.stat.size > maxPreviewBytes) {
+      return info;
+    }
+    try {
+      const [localBuf, packet] = await Promise.all([
+        this.ctx.app.vault.readBinary(local),
+        setup.api.download((_c = op.remoteKey) != null ? _c : op.path)
+      ]);
+      const decrypted = await setup.crypto.decrypt(packet, op.path);
+      const dec = new TextDecoder();
+      info.diffLines = computeLineDiff(dec.decode(decrypted.plaintext), dec.decode(localBuf));
+    } catch (e) {
+    }
+    return info;
   }
   /** IMP-2 "keep mine": overwrite the remote original with the local version. */
   async pushLocalOverRemote(op, setup, summary, record) {
@@ -2142,7 +2252,8 @@ var _SyncEngine = class _SyncEngine {
       const merged = await this.tryMarkdownMerge(op, setup, summary, record);
       if (merged) return;
     }
-    const choice = await this.askConflictResolution(op.path);
+    const info = this.ctx.resolveConflict && (this.runInteractive || this.conflictsAsked < CONFLICT_PROMPT_LIMIT) ? await this.buildConflictInfo(op, local, setup) : void 0;
+    const choice = await this.askConflictResolution(op.path, info);
     if (choice === "skip") {
       summary.skipped++;
       this.ctx.notify(`Conflict in ${op.path} skipped \u2014 it will be offered again next sync.`, 6e3);
@@ -2839,6 +2950,36 @@ function isAutoSyncAllowed(wifiOnly, info) {
 
 // src/settings.ts
 var import_obsidian3 = require("obsidian");
+var ImportSetupModal = class extends import_obsidian3.Modal {
+  constructor(app, onImport) {
+    super(app);
+    this.onImport = onImport;
+  }
+  onOpen() {
+    this.titleEl.setText("E2EE Sync: import connection setup");
+    this.contentEl.createEl("p", {
+      text: 'Paste the "e2ee-sync-v1:..." setup code copied from another device. You will still enter your E2EE password separately.'
+    });
+    const input = this.contentEl.createEl("textarea", {
+      attr: { rows: "3", placeholder: "e2ee-sync-v1:..." }
+    });
+    input.style.width = "100%";
+    input.style.marginBottom = "12px";
+    const row = this.contentEl.createDiv({ cls: "modal-button-container" });
+    const cancel = row.createEl("button", { text: "Cancel" });
+    const apply = row.createEl("button", { text: "Import", cls: "mod-cta" });
+    cancel.onclick = () => this.close();
+    apply.onclick = async () => {
+      try {
+        await this.onImport(input.value);
+        this.close();
+      } catch (error) {
+        new import_obsidian3.Notice(`E2EE Sync: ${errorMessage(error)}`, 6e3);
+      }
+    };
+    window.setTimeout(() => input.focus(), 50);
+  }
+};
 var INTRO_TEXT = "Files are encrypted on this device before upload; file paths, sizes, and timestamps remain visible to the server.";
 var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
   constructor(app, plugin) {
@@ -2847,6 +2988,8 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     this.isTestingConnection = false;
     this.testConnBtn = null;
     this.syncNowBtn = null;
+    this.verifyBtn = null;
+    this.restoreBtn = null;
     this.pendingSave = Promise.resolve();
   }
   enqueueSave(task) {
@@ -3054,10 +3197,111 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
                 control: { type: "toggle", key: "configSync.workspace" }
               }
             ]
+          },
+          {
+            type: "group",
+            heading: "Device Onboarding & Recovery",
+            items: [
+              {
+                name: "Connection setup",
+                desc: "Copy Server URL and API token to another device (excludes your E2EE password).",
+                render: (setting) => {
+                  setting.addButton((btn) => {
+                    btn.setButtonText("Copy setup").onClick(() => {
+                      void this.copySetupCode();
+                    });
+                  });
+                  setting.addButton((btn) => {
+                    btn.setButtonText("Import setup").onClick(() => {
+                      new ImportSetupModal(this.app, (raw) => this.importSetupCode(raw)).open();
+                    });
+                  });
+                }
+              },
+              {
+                name: "Maintenance",
+                desc: "Check remote file hashes/decryption or re-download everything from the server.",
+                render: (setting) => {
+                  setting.addButton((btn) => {
+                    btn.setButtonText("Verify integrity").onClick(() => {
+                      void this.plugin.runIntegrityCheck();
+                    });
+                    this.verifyBtn = btn.buttonEl;
+                  });
+                  setting.addButton((btn) => {
+                    btn.setButtonText("Restore from server").onClick(() => {
+                      void this.plugin.runRestoreFromServer();
+                    });
+                    this.restoreBtn = btn.buttonEl;
+                  });
+                  this.refreshActionButtons();
+                  const unsub = this.plugin.onStatusChange(() => this.refreshActionButtons());
+                  return () => {
+                    unsub();
+                    this.verifyBtn = null;
+                    this.restoreBtn = null;
+                  };
+                }
+              },
+              {
+                name: "Recent sync activity",
+                desc: "Latest sync outcomes for this session.",
+                render: (setting) => {
+                  const box = setting.settingEl.createDiv({ cls: "e2ee-sync-log" });
+                  const renderLog = () => {
+                    box.empty();
+                    const entries = this.plugin.getSyncLog();
+                    if (entries.length === 0) {
+                      box.createDiv({ text: "No sync activity recorded yet.", cls: "e2ee-sync-log-row" });
+                      return;
+                    }
+                    for (const entry of entries) {
+                      box.createDiv({
+                        text: `[${entry.time}] ${entry.status}: ${entry.summary}`,
+                        cls: "e2ee-sync-log-row"
+                      });
+                    }
+                  };
+                  renderLog();
+                  const unsub = this.plugin.onStatusChange(renderLog);
+                  return unsub;
+                }
+              }
+            ]
           }
         ]
       }
     ];
+  }
+  async copySetupCode() {
+    await this.pendingSave;
+    const url = this.plugin.settings.serverUrl.trim();
+    const token = this.plugin.effectiveApiToken;
+    if (!url || !token) {
+      new import_obsidian3.Notice("E2EE Sync: enter Server URL and API token first.", 5e3);
+      return;
+    }
+    const urlProblem = validateServerUrl(url);
+    if (urlProblem) {
+      new import_obsidian3.Notice(`E2EE Sync: ${urlProblem}`, 6e3);
+      return;
+    }
+    try {
+      const code = encodeConnectionProfile({ serverUrl: url, apiToken: token });
+      await navigator.clipboard.writeText(code);
+      new import_obsidian3.Notice("E2EE Sync: setup code copied to clipboard (E2EE password not included).", 4e3);
+    } catch (error) {
+      new import_obsidian3.Notice(`E2EE Sync: could not copy setup code \u2014 ${errorMessage(error)}`, 6e3);
+    }
+  }
+  async importSetupCode(raw) {
+    const profile = decodeConnectionProfile(raw);
+    this.plugin.settings.serverUrl = profile.serverUrl;
+    this.plugin.settings.apiToken = profile.apiToken;
+    await this.plugin.saveSettings();
+    this.update();
+    this.refreshActionButtons();
+    new import_obsidian3.Notice("E2EE Sync: connection setup imported. Enter your E2EE password if needed.", 4500);
   }
   renderSecretInput(setting, opts) {
     let inputEl = null;
@@ -3127,6 +3371,13 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
         this.syncNowBtn.setAttribute("aria-label", "Run a full synchronization cycle immediately.");
         this.syncNowBtn.title = "";
       }
+    }
+    const busyOrIncomplete = this.plugin.isSyncing || !hasUrl || !hasToken || !hasPassword || Boolean(urlProblem);
+    if (this.verifyBtn) {
+      this.verifyBtn.disabled = busyOrIncomplete;
+    }
+    if (this.restoreBtn) {
+      this.restoreBtn.disabled = busyOrIncomplete;
     }
   }
   getControlValue(key) {
@@ -3404,9 +3655,10 @@ var IntegrityReportModal = class extends import_obsidian4.Modal {
   }
 };
 var ConflictModal = class extends import_obsidian4.Modal {
-  constructor(app, path, onSubmit) {
+  constructor(app, path, info, onSubmit) {
     super(app);
     this.path = path;
+    this.info = info;
     this.onSubmit = onSubmit;
   }
   onOpen() {
@@ -3421,6 +3673,24 @@ var ConflictModal = class extends import_obsidian4.Modal {
     this.contentEl.createEl("p", {
       text: `This device and the server both changed "${this.path}". Choose which version to keep \u2014 the other one will not survive this choice.`
     });
+    if (this.info) {
+      const fmtTime = (ms) => ms ? new Date(ms).toLocaleString() : "unknown";
+      const fmtSize = (b) => b !== void 0 ? `${b} B` : "?";
+      this.contentEl.createEl("p", {
+        text: `Local: ${fmtSize(this.info.localSize)} (${fmtTime(this.info.localMtime)}) \xB7 Server: ${fmtSize(this.info.remoteSize)} (${fmtTime(this.info.remoteMtime)})`,
+        cls: "setting-item-description"
+      });
+      if (this.info.diffLines && this.info.diffLines.length > 0) {
+        const box = this.contentEl.createDiv({ cls: "e2ee-diff-box" });
+        for (const line of this.info.diffLines) {
+          const prefix = line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  ";
+          box.createDiv({
+            text: prefix + line.text,
+            cls: `e2ee-diff-line e2ee-diff-${line.kind}`
+          });
+        }
+      }
+    }
     const row = this.contentEl.createDiv({ cls: "modal-button-container" });
     const button = (text, cls, choice, confirm = false) => {
       const b = row.createEl("button", { text, cls: confirm ? "mod-cta" : cls });
@@ -3463,6 +3733,15 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     this.currentStatus = "idle";
     this.activeNotice = null;
     this.statusListeners = /* @__PURE__ */ new Set();
+    this.syncLog = [];
+  }
+  getSyncLog() {
+    return this.syncLog;
+  }
+  pushSyncLog(status, summary) {
+    const time = this.formatTime(/* @__PURE__ */ new Date());
+    this.syncLog.unshift({ time, status, summary });
+    if (this.syncLog.length > 20) this.syncLog.length = 20;
   }
   get isSyncing() {
     var _a;
@@ -3541,8 +3820,8 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
         }
         await this.saveSettings();
       },
-      resolveConflict: (path) => new Promise((resolve) => {
-        new ConflictModal(this.app, path, resolve).open();
+      resolveConflict: (path, info) => new Promise((resolve) => {
+        new ConflictModal(this.app, path, info, resolve).open();
       }),
       setProgress: (progress) => this.showProgress(progress)
     });
@@ -3992,8 +4271,10 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       this.lastSyncedAt = /* @__PURE__ */ new Date();
       this.lastErrorSummary = null;
       this.lastErrorNotice = "";
+      this.pushSyncLog(status, message != null ? message : "Synced");
     } else if ((status === "error" || status === "offline") && message) {
       this.lastErrorSummary = message;
+      this.pushSyncLog(status, message);
     }
     const syncedTime = this.lastSyncedAt ? this.formatTime(this.lastSyncedAt) : null;
     const labels = {

@@ -7,12 +7,43 @@
  * password-change journal reset) are applied in setControlValue.
  */
 
-import { Notice, PluginSettingTab } from 'obsidian';
+import { Modal, Notice, PluginSettingTab } from 'obsidian';
 import type { App, Setting, SettingDefinitionItem } from 'obsidian';
 import { SyncApi } from './api';
 import { deriveKey, deriveKeyMaterial, saltFromVaultId, toHex } from './crypto';
 import type E2eeSyncPlugin from './main';
-import { errorMessage, validateServerUrl } from './util';
+import { decodeConnectionProfile, encodeConnectionProfile, errorMessage, validateServerUrl } from './util';
+
+class ImportSetupModal extends Modal {
+  constructor(app: App, private readonly onImport: (raw: string) => Promise<void>) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText('E2EE Sync: import connection setup');
+    this.contentEl.createEl('p', {
+      text: 'Paste the "e2ee-sync-v1:..." setup code copied from another device. You will still enter your E2EE password separately.',
+    });
+    const input = this.contentEl.createEl('textarea', {
+      attr: { rows: '3', placeholder: 'e2ee-sync-v1:...' },
+    });
+    input.style.width = '100%';
+    input.style.marginBottom = '12px';
+    const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
+    const cancel = row.createEl('button', { text: 'Cancel' });
+    const apply = row.createEl('button', { text: 'Import', cls: 'mod-cta' });
+    cancel.onclick = () => this.close();
+    apply.onclick = async () => {
+      try {
+        await this.onImport(input.value);
+        this.close();
+      } catch (error) {
+        new Notice(`E2EE Sync: ${errorMessage(error)}`, 6000);
+      }
+    };
+    window.setTimeout(() => input.focus(), 50);
+  }
+}
 
 const INTRO_TEXT =
   'Files are encrypted on this device before upload; file paths, sizes, and timestamps remain visible to the server.';
@@ -21,6 +52,8 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
   private isTestingConnection = false;
   private testConnBtn: HTMLButtonElement | null = null;
   private syncNowBtn: HTMLButtonElement | null = null;
+  private verifyBtn: HTMLButtonElement | null = null;
+  private restoreBtn: HTMLButtonElement | null = null;
   private pendingSave: Promise<void> = Promise.resolve();
 
   constructor(app: App, private readonly plugin: E2eeSyncPlugin) {
@@ -236,9 +269,112 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
               },
             ],
           },
+          {
+            type: 'group',
+            heading: 'Device Onboarding & Recovery',
+            items: [
+              {
+                name: 'Connection setup',
+                desc: 'Copy Server URL and API token to another device (excludes your E2EE password).',
+                render: (setting) => {
+                  setting.addButton((btn) => {
+                    btn.setButtonText('Copy setup').onClick(() => {
+                      void this.copySetupCode();
+                    });
+                  });
+                  setting.addButton((btn) => {
+                    btn.setButtonText('Import setup').onClick(() => {
+                      new ImportSetupModal(this.app, (raw) => this.importSetupCode(raw)).open();
+                    });
+                  });
+                },
+              },
+              {
+                name: 'Maintenance',
+                desc: 'Check remote file hashes/decryption or re-download everything from the server.',
+                render: (setting) => {
+                  setting.addButton((btn) => {
+                    btn.setButtonText('Verify integrity').onClick(() => {
+                      void this.plugin.runIntegrityCheck();
+                    });
+                    this.verifyBtn = btn.buttonEl;
+                  });
+                  setting.addButton((btn) => {
+                    btn.setButtonText('Restore from server').onClick(() => {
+                      void this.plugin.runRestoreFromServer();
+                    });
+                    this.restoreBtn = btn.buttonEl;
+                  });
+                  this.refreshActionButtons();
+                  const unsub = this.plugin.onStatusChange(() => this.refreshActionButtons());
+                  return () => {
+                    unsub();
+                    this.verifyBtn = null;
+                    this.restoreBtn = null;
+                  };
+                },
+              },
+              {
+                name: 'Recent sync activity',
+                desc: 'Latest sync outcomes for this session.',
+                render: (setting) => {
+                  const box = setting.settingEl.createDiv({ cls: 'e2ee-sync-log' });
+                  const renderLog = () => {
+                    box.empty();
+                    const entries = this.plugin.getSyncLog();
+                    if (entries.length === 0) {
+                      box.createDiv({ text: 'No sync activity recorded yet.', cls: 'e2ee-sync-log-row' });
+                      return;
+                    }
+                    for (const entry of entries) {
+                      box.createDiv({
+                        text: `[${entry.time}] ${entry.status}: ${entry.summary}`,
+                        cls: 'e2ee-sync-log-row',
+                      });
+                    }
+                  };
+                  renderLog();
+                  const unsub = this.plugin.onStatusChange(renderLog);
+                  return unsub;
+                },
+              },
+            ],
+          },
         ],
       },
     ];
+  }
+
+  private async copySetupCode(): Promise<void> {
+    await this.pendingSave;
+    const url = this.plugin.settings.serverUrl.trim();
+    const token = this.plugin.effectiveApiToken;
+    if (!url || !token) {
+      new Notice('E2EE Sync: enter Server URL and API token first.', 5000);
+      return;
+    }
+    const urlProblem = validateServerUrl(url);
+    if (urlProblem) {
+      new Notice(`E2EE Sync: ${urlProblem}`, 6000);
+      return;
+    }
+    try {
+      const code = encodeConnectionProfile({ serverUrl: url, apiToken: token });
+      await navigator.clipboard.writeText(code);
+      new Notice('E2EE Sync: setup code copied to clipboard (E2EE password not included).', 4000);
+    } catch (error) {
+      new Notice(`E2EE Sync: could not copy setup code — ${errorMessage(error)}`, 6000);
+    }
+  }
+
+  private async importSetupCode(raw: string): Promise<void> {
+    const profile = decodeConnectionProfile(raw);
+    this.plugin.settings.serverUrl = profile.serverUrl;
+    this.plugin.settings.apiToken = profile.apiToken;
+    await this.plugin.saveSettings();
+    this.update();
+    this.refreshActionButtons();
+    new Notice('E2EE Sync: connection setup imported. Enter your E2EE password if needed.', 4500);
   }
 
   private renderSecretInput(
@@ -318,6 +454,14 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
         this.syncNowBtn.setAttribute('aria-label', 'Run a full synchronization cycle immediately.');
         this.syncNowBtn.title = '';
       }
+    }
+
+    const busyOrIncomplete = this.plugin.isSyncing || !hasUrl || !hasToken || !hasPassword || Boolean(urlProblem);
+    if (this.verifyBtn) {
+      this.verifyBtn.disabled = busyOrIncomplete;
+    }
+    if (this.restoreBtn) {
+      this.restoreBtn.disabled = busyOrIncomplete;
     }
   }
 

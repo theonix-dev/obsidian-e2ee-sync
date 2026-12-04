@@ -158,6 +158,28 @@ async function run() {
   equal(recoveredPw, 'right-pw', 'onPasswordRecovered receives the verified password');
   equal(uploadedVerifier, false, 'existing per-key verifier used without re-seeding');
 
+  const utilMod = await loadModule('src/util.ts');
+  const code = utilMod.encodeConnectionProfile({
+    serverUrl: ' https://sync.example.com ',
+    apiToken: ' tok-1234567890abcdef ',
+  });
+  ok(code.startsWith('e2ee-sync-v1:'), 'setup code carries version prefix');
+  const decoded = utilMod.decodeConnectionProfile(code);
+  equal(decoded.serverUrl, 'https://sync.example.com', 'decoded serverUrl is trimmed');
+  equal(decoded.apiToken, 'tok-1234567890abcdef', 'decoded apiToken is trimmed');
+
+  let invalidThrew = false;
+  try {
+    utilMod.decodeConnectionProfile('bad-prefix:abc');
+  } catch {
+    invalidThrew = true;
+  }
+  ok(invalidThrew, 'invalid setup code throws');
+
+  const diff = utilMod.computeLineDiff('line1\nold\nline3', 'line1\nnew\nline3');
+  ok(diff.some((d) => d.kind === 'del' && d.text === 'old'), 'diff marks removed remote line');
+  ok(diff.some((d) => d.kind === 'add' && d.text === 'new'), 'diff marks added local line');
+
   finish('ux.spec');
 }
 

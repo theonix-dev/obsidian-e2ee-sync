@@ -66,8 +66,8 @@ import { cdcChunkSlices } from './cdc';
 import { ignoreMatcherFromSources } from './ignore';
 import type { IgnoreMatcher } from './ignore';
 import { MERGE_MAX_BYTES, merge3 } from './merge';
-import type { ProgressLike } from './util';
-import { errorMessage } from './util';
+import type { DiffLine, ProgressLike } from './util';
+import { computeLineDiff, errorMessage } from './util';
 
 /** Per-file debounce window for local vault events (ms). */
 const DEBOUNCE_MS = 2500;
@@ -252,6 +252,15 @@ interface UploadResult {
   chunkHashes: string[] | null;
 }
 
+export interface ConflictInfo {
+  path: string;
+  localMtime?: number;
+  remoteMtime?: number;
+  localSize?: number;
+  remoteSize?: number;
+  diffLines?: DiffLine[];
+}
+
 export interface EngineContext {
   app: App;
   getSettings: () => PluginSettings;
@@ -280,7 +289,7 @@ export interface EngineContext {
    * IMP-2: ask the user how to resolve a conflicted file. Resolve with the
    * choice, or null for "keep both" (Esc). Omitted => silent keep-both.
    */
-  resolveConflict?(path: string): Promise<ConflictResolution | null>;
+  resolveConflict?(path: string, info?: ConflictInfo): Promise<ConflictResolution | null>;
   /**
    * IMP-3: progress of the running cycle — emitted on every op start/completion
    * and per chunk of large-file uploads. Omitted => no progress UI.
@@ -1410,19 +1419,51 @@ export class SyncEngine {
    * (UI-storm guard); prompts are serialized so the upload pool can never
    * stack two modals. Null (Esc) resolves to keep-both.
    */
-  private askConflictResolution(path: string): Promise<ConflictResolution | null> {
+  private askConflictResolution(path: string, info?: ConflictInfo): Promise<ConflictResolution | null> {
     const ask = this.ctx.resolveConflict;
     if (!ask) return Promise.resolve('both');
     if (!this.runInteractive && this.conflictsAsked >= CONFLICT_PROMPT_LIMIT) {
       return Promise.resolve('both');
     }
     this.conflictsAsked++;
-    const run = this.conflictPromptChain.then(() => ask(path));
+    const run = this.conflictPromptChain.then(() => ask(path, info));
     this.conflictPromptChain = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
+  }
+
+  /** Build metadata + optional line diff for the interactive conflict modal. */
+  private async buildConflictInfo(
+    op: PlannedOp,
+    local: TFile,
+    setup: SyncSetup,
+  ): Promise<ConflictInfo> {
+    const info: ConflictInfo = {
+      path: op.path,
+      localMtime: local.stat.mtime,
+      localSize: local.stat.size,
+      remoteMtime: op.remote?.mtime,
+      remoteSize: op.remote?.size,
+    };
+    const isText = /\.(md|txt|json|css|ya?ml|csv)$/i.test(op.path);
+    const maxPreviewBytes = 256 * 1024;
+    if (!isText || !op.remote || op.remote.size > maxPreviewBytes || local.stat.size > maxPreviewBytes) {
+      return info;
+    }
+    try {
+      const [localBuf, packet] = await Promise.all([
+        this.ctx.app.vault.readBinary(local),
+        setup.api.download(op.remoteKey ?? op.path),
+      ]);
+      const decrypted = await setup.crypto.decrypt(packet, op.path);
+      const dec = new TextDecoder();
+      info.diffLines = computeLineDiff(dec.decode(decrypted.plaintext), dec.decode(localBuf));
+    } catch {
+      // Preview failure must never block conflict resolution.
+    }
+    return info;
   }
 
   /** IMP-2 "keep mine": overwrite the remote original with the local version. */
@@ -1476,7 +1517,10 @@ export class SyncEngine {
       if (merged) return;
     }
 
-    const choice = await this.askConflictResolution(op.path);
+    const info = this.ctx.resolveConflict && (this.runInteractive || this.conflictsAsked < CONFLICT_PROMPT_LIMIT)
+      ? await this.buildConflictInfo(op, local, setup)
+      : undefined;
+    const choice = await this.askConflictResolution(op.path, info);
     if (choice === 'skip') {
       // Leave local and remote untouched; the conflict re-plans next cycle.
       summary.skipped++;
