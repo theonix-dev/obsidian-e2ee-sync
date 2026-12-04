@@ -1108,6 +1108,91 @@ async function run() {
       );
       fs.rmSync(`${indexPath}.lost`, { force: true });
     }
+
+    console.log('[15] server version history & multi-vault');
+    {
+      const mvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ee-mv-'));
+      const mvPort = 18080 + Math.floor(Math.random() * 1000);
+      const tokWork = 'work-token-aaaaaaaaaaaaaaaa';
+      const tokPersonal = 'personal-token-bbbbbbbbbbbb';
+      const mvChild = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+        env: {
+          ...process.env,
+          PORT: String(mvPort),
+          HOST: '127.0.0.1',
+          DATA_DIR: mvDir,
+          AUTH_TOKEN: '',
+          AUTH_TOKENS: '',
+          VAULT_TOKENS: `work:${tokWork},personal:${tokPersonal}`,
+          MAX_FILE_VERSIONS: '2',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('mv server timeout')), 5000);
+          mvChild.stdout.on('data', (d) => {
+            if (d.toString().includes('listening on')) {
+              clearTimeout(t);
+              resolve();
+            }
+          });
+          mvChild.stderr.on('data', (d) => {
+            const s = d.toString();
+            if (s.includes('[fatal]')) {
+              clearTimeout(t);
+              reject(new Error(s));
+            }
+          });
+        });
+
+        const mvApi = (tok, method, p, opts = {}) =>
+          fetch(`http://127.0.0.1:${mvPort}${p}`, {
+            method,
+            headers: { Authorization: `Bearer ${tok}`, ...(opts.headers || {}) },
+            body: opts.body,
+          });
+
+        const metaW = await (await mvApi(tokWork, 'GET', '/api/meta')).json();
+        const metaP = await (await mvApi(tokPersonal, 'GET', '/api/meta')).json();
+        ok(metaW.vaultId && metaP.vaultId && metaW.vaultId !== metaP.vaultId, 'multi-vault isolates vaultId per token');
+
+        const b1 = Buffer.from('cipher-v1');
+        const b2 = Buffer.from('cipher-v2');
+        const b3 = Buffer.from('cipher-v3');
+        await mvApi(tokWork, 'POST', '/api/upload', {
+          body: b1,
+          headers: { 'X-File-Path': 'doc.md', 'X-Cipher-Hash': sha256Hex(b1) },
+        });
+        await mvApi(tokWork, 'POST', '/api/upload', {
+          body: b2,
+          headers: { 'X-File-Path': 'doc.md', 'X-Cipher-Hash': sha256Hex(b2) },
+        });
+        await mvApi(tokWork, 'POST', '/api/upload', {
+          body: b3,
+          headers: { 'X-File-Path': 'doc.md', 'X-Cipher-Hash': sha256Hex(b3) },
+        });
+
+        const idxP = await (await mvApi(tokPersonal, 'GET', '/api/index')).json();
+        ok(!idxP.files['doc.md'], 'personal vault does not see work vault files');
+
+        const vers = await (await mvApi(tokWork, 'GET', '/api/versions?path=doc.md')).json();
+        ok(Array.isArray(vers.versions) && vers.versions.length === 2, 'MAX_FILE_VERSIONS=2 retains latest 2 snapshots');
+        ok(vers.versions[0].hash === sha256Hex(b2), 'newest archived snapshot is v2');
+
+        const restoreRes = await mvApi(
+          tokWork,
+          'POST',
+          `/api/restore-version?path=doc.md&id=${encodeURIComponent(vers.versions[0].id)}`,
+        );
+        ok(restoreRes.ok, 'POST /api/restore-version succeeds');
+        const dl = Buffer.from(await (await mvApi(tokWork, 'GET', '/api/download?path=doc.md')).arrayBuffer());
+        ok(dl.equals(b2), 'restored file bytes match archived snapshot v2');
+      } finally {
+        mvChild.kill('SIGKILL');
+        fs.rmSync(mvDir, { recursive: true, force: true });
+      }
+    }
   } finally {
     child.kill('SIGKILL');
     resumedChild?.kill('SIGKILL');

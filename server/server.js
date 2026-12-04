@@ -67,6 +67,7 @@ const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 256 * 1024 * 1024);
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 2 * 1024 * 1024 * 1024);
 const TOMBSTONE_TTL_DAYS = Number(process.env.TOMBSTONE_TTL_DAYS || 0);
 const STAGING_TTL_HOURS = Number(process.env.STAGING_TTL_HOURS || 24);
+const MAX_FILE_VERSIONS = Math.max(0, Math.floor(Number(process.env.MAX_FILE_VERSIONS ?? 5)));
 /** Farthest future a client-supplied mtime may claim (guards the clients'
  * first-sync "newest mtime wins" heuristic against skewed device clocks). */
 const MAX_MTIME_SKEW_MS = 24 * 3600 * 1000;
@@ -76,37 +77,87 @@ const AUTH_TOKEN_LIST = [
   ...AUTH_TOKEN.split(',').map((t) => t.trim()).filter(Boolean),
   ...(process.env.AUTH_TOKENS || '').split(',').map((t) => t.trim()).filter(Boolean),
 ];
-if (AUTH_TOKEN_LIST.length === 0 || AUTH_TOKEN_LIST.some((t) => t.length < 16)) {
+
+// Optional multi-vault token mapping: VAULT_TOKENS="work:tok1,personal:tok2"
+const VAULT_TOKEN_ENTRIES = (process.env.VAULT_TOKENS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .map((pair) => {
+    const colon = pair.indexOf(':');
+    if (colon <= 0) return null;
+    const vaultName = pair.slice(0, colon).trim();
+    const token = pair.slice(colon + 1).trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(vaultName) || !token) return null;
+    return { vaultName, token };
+  })
+  .filter(Boolean);
+
+const ALL_TOKENS = [
+  ...AUTH_TOKEN_LIST.map((token) => ({ vaultName: 'default', token })),
+  ...VAULT_TOKEN_ENTRIES,
+];
+
+if (ALL_TOKENS.length === 0 || ALL_TOKENS.some((e) => e.token.length < 16)) {
   console.error(
-    '[fatal] No AUTH_TOKEN (or all tokens are shorter than 16 characters).\n' +
+    '[fatal] No AUTH_TOKEN/VAULT_TOKENS (or a token is shorter than 16 characters).\n' +
       '        Generate one with:  openssl rand -hex 32\n' +
       '        Then start with:    AUTH_TOKEN=<token> node server.js',
   );
   process.exit(1);
 }
 
-const FILES_DIR = path.join(DATA_DIR, 'files');
-const STAGING_DIR = path.join(DATA_DIR, 'staging');
-const META_PATH = path.join(DATA_DIR, 'meta.json');
-const INDEX_PATH = path.join(DATA_DIR, 'index.json');
+// ------------------------------------------------------------ vault stores ---
+
+function createVaultStore(name, rootDir) {
+  const store = {
+    name,
+    rootDir,
+    filesDir: path.join(rootDir, 'files'),
+    stagingDir: path.join(rootDir, 'staging'),
+    versionsDir: path.join(rootDir, 'versions'),
+    metaPath: path.join(rootDir, 'meta.json'),
+    indexPath: path.join(rootDir, 'index.json'),
+    meta: { vaultId: '' },
+    index: new Map(),
+    staging: new Map(),
+    persistIndex: null,
+  };
+  store.persistIndex = () => persistJson(store.indexPath, Object.fromEntries(store.index));
+  return store;
+}
+
+const VAULTS = new Map();
+if (AUTH_TOKEN_LIST.length > 0) {
+  VAULTS.set('default', createVaultStore('default', DATA_DIR));
+}
+for (const { vaultName } of VAULT_TOKEN_ENTRIES) {
+  if (!VAULTS.has(vaultName)) {
+    VAULTS.set(vaultName, createVaultStore(vaultName, path.join(DATA_DIR, 'vaults', vaultName)));
+  }
+}
 
 // ------------------------------------------------------------------ auth ----
 
-const TOKEN_DIGESTS = AUTH_TOKEN_LIST.map((t) =>
-  crypto.createHash('sha256').update(t, 'utf8').digest(),
-);
+const TOKEN_ROUTES = ALL_TOKENS.map(({ vaultName, token }) => ({
+  vaultName,
+  digest: crypto.createHash('sha256').update(token, 'utf8').digest(),
+}));
 
-function isAuthorized(req) {
+function authorizeRequest(req) {
   const header = req.headers['authorization'] || '';
   const match = /^Bearer\s+(.+)$/.exec(header);
-  if (!match) return false;
+  if (!match) return null;
   // Hash both sides first: timingSafeEqual requires equal lengths and hashing
-  // avoids leaking the token length. Compare against every configured token
-  // so per-device tokens (PROB-5) all authorize.
+  // avoids leaking the token length.
   const digest = crypto.createHash('sha256').update(match[1], 'utf8').digest();
-  return TOKEN_DIGESTS.some(
-    (known) => digest.length === known.length && crypto.timingSafeEqual(digest, known),
-  );
+  let matchedVault = null;
+  for (const { vaultName, digest: known } of TOKEN_ROUTES) {
+    if (digest.length === known.length && crypto.timingSafeEqual(digest, known)) {
+      matchedVault = VAULTS.get(vaultName) || null;
+    }
+  }
+  return matchedVault;
 }
 
 /** Throttle repeated auth failures per source address (memory-bounded). */
@@ -182,19 +233,10 @@ let meta = null;
  */
 const index = new Map();
 
-/**
- * Resumable chunked uploads (PROB-3). One directory per upload under
- * DATA_DIR/staging/<uploadId>/ holding meta.json plus <n>.part files; the
- * in-memory map mirrors the on-disk state and is rebuilt on startup.
- * @type {Map<string, {path:string,totalBytes:number,chunkCount:number,
- *                     fileManifest:string,createdAt:number}>}
- */
-const staging = new Map();
-
-function stagingDir(uploadId) {
+function stagingDir(vault, uploadId) {
   // uploadId is always server-generated hex — reject anything else outright.
   if (!/^[0-9a-f]{32}$/.test(uploadId)) throw new HttpError(400, 'Malformed uploadId.');
-  return path.join(STAGING_DIR, uploadId);
+  return path.join(vault.stagingDir, uploadId);
 }
 
 async function writeJsonAtomic(filePath, data) {
@@ -211,7 +253,68 @@ function persistJson(filePath, data) {
     .catch((err) => console.error(`[warn] failed to persist ${path.basename(filePath)}: ${err.message}`));
   return persistChain;
 }
-const persistIndex = () => persistJson(INDEX_PATH, Object.fromEntries(index));
+
+function versionDirForPath(vault, clientPath) {
+  const pathHash = crypto.createHash('sha256').update(clientPath, 'utf8').digest('hex');
+  return path.join(vault.versionsDir, pathHash);
+}
+
+async function archiveCurrentVersion(vault, clientPath, targetFile) {
+  if (!(MAX_FILE_VERSIONS > 0)) return;
+  const prev = vault.index.get(clientPath);
+  if (!prev || prev.deleted) return;
+  try {
+    const stat = await fsp.lstat(targetFile);
+    if (!stat.isFile()) return;
+  } catch {
+    return;
+  }
+  const vDir = versionDirForPath(vault, clientPath);
+  await fsp.mkdir(vDir, { recursive: true, mode: 0o700 });
+  const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const blobDest = path.join(vDir, `${id}.blob`);
+  const metaDest = path.join(vDir, `${id}.json`);
+  await fsp.copyFile(targetFile, blobDest);
+  await writeJsonAtomic(metaDest, {
+    id,
+    path: clientPath,
+    mtime: prev.mtime,
+    size: prev.size,
+    hash: prev.hash,
+    keyId: prev.keyId || '',
+    ver: prev.ver || 0,
+    manifest: prev.manifest || '',
+    archivedAt: Date.now(),
+  });
+  // Prune oldest snapshots beyond MAX_FILE_VERSIONS.
+  const all = await listFileVersions(vault, clientPath);
+  for (const old of all.slice(MAX_FILE_VERSIONS)) {
+    await fsp.unlink(path.join(vDir, `${old.id}.blob`)).catch(() => {});
+    await fsp.unlink(path.join(vDir, `${old.id}.json`)).catch(() => {});
+  }
+}
+
+async function listFileVersions(vault, clientPath) {
+  const vDir = versionDirForPath(vault, clientPath);
+  let names;
+  try {
+    names = await fsp.readdir(vDir);
+  } catch {
+    return [];
+  }
+  const items = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const m = JSON.parse(await fsp.readFile(path.join(vDir, name), 'utf8'));
+      if (m && typeof m.id === 'string') items.push(m);
+    } catch {
+      /* skip corrupt snapshot metadata */
+    }
+  }
+  items.sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
+  return items;
+}
 
 /**
  * Per-path mutation lock: the sequence [rename/unlink on disk] + [index.set]
@@ -233,36 +336,36 @@ function withPathLock(key, fn) {
 
 /** Remove upload/persist temp files left behind by crashed requests, and
  *  staging uploads abandoned for longer than STAGING_TTL_HOURS. */
-async function cleanupTmpFiles() {
+async function cleanupTmpFiles(vault) {
   let names;
   try {
-    names = await fsp.readdir(DATA_DIR);
+    names = await fsp.readdir(vault.rootDir);
   } catch {
     return;
   }
   await Promise.all(
     names
       .filter((n) => n.endsWith('.tmp'))
-      .map((n) => fsp.unlink(path.join(DATA_DIR, n)).catch(() => {})),
+      .map((n) => fsp.unlink(path.join(vault.rootDir, n)).catch(() => {})),
   );
 
   // Staging sweep (PROB-3): abandoned chunked uploads must not squat on disk.
   let stagingIds;
   try {
-    stagingIds = await fsp.readdir(STAGING_DIR);
+    stagingIds = await fsp.readdir(vault.stagingDir);
   } catch {
     stagingIds = [];
   }
   const cutoff = Date.now() - STAGING_TTL_HOURS * 3600_000;
   for (const id of stagingIds) {
-    const dir = path.join(STAGING_DIR, id);
+    const dir = path.join(vault.stagingDir, id);
     try {
       const metaPath = path.join(dir, 'meta.json');
       const stat = await fsp.stat(metaPath).catch(() => null);
       const stale = stat ? stat.mtimeMs < cutoff : true;
       if (stale) {
         await fsp.rm(dir, { recursive: true, force: true });
-        staging.delete(id);
+        vault.staging.delete(id);
       }
     } catch {
       /* best effort */
@@ -270,25 +373,25 @@ async function cleanupTmpFiles() {
   }
 }
 
-async function loadState() {
-  await fsp.mkdir(FILES_DIR, { recursive: true, mode: 0o700 });
-  await fsp.mkdir(STAGING_DIR, { recursive: true, mode: 0o700 });
+async function loadState(vault) {
+  await fsp.mkdir(vault.filesDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(vault.stagingDir, { recursive: true, mode: 0o700 });
 
   try {
-    meta = JSON.parse(await fsp.readFile(META_PATH, 'utf8'));
+    vault.meta = JSON.parse(await fsp.readFile(vault.metaPath, 'utf8'));
   } catch {
-    meta = { vaultId: crypto.randomBytes(16).toString('hex') };
-    await writeJsonAtomic(META_PATH, meta);
+    vault.meta = { vaultId: crypto.randomBytes(16).toString('hex') };
+    await writeJsonAtomic(vault.metaPath, vault.meta);
   }
-  if (!meta || typeof meta.vaultId !== 'string' || meta.vaultId.length < 8) {
-    throw new Error(`${META_PATH} exists but has no valid vaultId — refusing to overwrite it.`);
+  if (!vault.meta || typeof vault.meta.vaultId !== 'string' || vault.meta.vaultId.length < 8) {
+    throw new Error(`${vault.metaPath} exists but has no valid vaultId — refusing to overwrite it.`);
   }
 
   try {
-    const raw = JSON.parse(await fsp.readFile(INDEX_PATH, 'utf8'));
+    const raw = JSON.parse(await fsp.readFile(vault.indexPath, 'utf8'));
     for (const [filePath, entry] of Object.entries(raw || {})) {
       if (typeof filePath === 'string' && entry && typeof entry === 'object') {
-        index.set(filePath.normalize('NFC'), {
+        vault.index.set(filePath.normalize('NFC'), {
           mtime: Number(entry.mtime) || 0,
           size: Number(entry.size) || 0,
           hash: String(entry.hash || ''),
@@ -309,11 +412,11 @@ async function loadState() {
 
   // Re-attach staging uploads that survived a restart.
   try {
-    for (const id of await fsp.readdir(STAGING_DIR)) {
+    for (const id of await fsp.readdir(vault.stagingDir)) {
       try {
-        const m = JSON.parse(await fsp.readFile(path.join(STAGING_DIR, id, 'meta.json'), 'utf8'));
+        const m = JSON.parse(await fsp.readFile(path.join(vault.stagingDir, id, 'meta.json'), 'utf8'));
         if (m && typeof m.path === 'string') {
-          staging.set(id, {
+          vault.staging.set(id, {
             path: m.path,
             totalBytes: Number(m.totalBytes) || 0,
             chunkCount: Number(m.chunkCount) || 0,
@@ -322,7 +425,7 @@ async function loadState() {
           });
         }
       } catch {
-        await fsp.rm(path.join(STAGING_DIR, id), { recursive: true, force: true }).catch(() => {});
+        await fsp.rm(path.join(vault.stagingDir, id), { recursive: true, force: true }).catch(() => {});
       }
     }
   } catch {
@@ -417,7 +520,7 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
   }
 }
 
-async function handleUpload(req, res, url) {
+async function handleUpload(req, res, url, vault) {
   const rawPath =
     req.headers['x-file-path'] !== undefined
       ? decodePathValue(req.headers['x-file-path'])
@@ -431,8 +534,8 @@ async function handleUpload(req, res, url) {
   const expectedHash = String(req.headers['x-cipher-hash'] ?? url.searchParams.get('hash') ?? '').toLowerCase();
   const { keyId, ver } = parseKeyHeaders(req);
 
-  const target = path.join(FILES_DIR, ...clientPath.split('/'));
-  const tmp = path.join(DATA_DIR, `upload-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const target = path.join(vault.filesDir, ...clientPath.split('/'));
+  const tmp = path.join(vault.rootDir, `upload-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
 
   const { size, hash } = await streamBodyToFile(req, tmp, MAX_BODY_BYTES);
   if (expectedHash && expectedHash !== hash) {
@@ -449,18 +552,19 @@ async function handleUpload(req, res, url) {
     ver,
     manifest: '',
   };
-  await withPathLock(clientPath, async () => {
+  await withPathLock(`${vault.name}:${clientPath}`, async () => {
+    await archiveCurrentVersion(vault, clientPath, target);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.rename(tmp, target); // atomic publish
-    index.set(clientPath, entry);
-    persistIndex();
+    vault.index.set(clientPath, entry);
+    vault.persistIndex();
   });
   sendJson(res, 200, { path: clientPath, ...entry });
 }
 
 // ------------------------------------------------- chunked transport (v3) --
 
-async function handleUploadBegin(req, res) {
+async function handleUploadBegin(req, res, vault) {
   const body = await readJsonBody(req);
   if (!body || typeof body !== 'object') throw new HttpError(400, 'Body must be a JSON object.');
   const clientPath = sanitizePath(body.path);
@@ -479,7 +583,7 @@ async function handleUploadBegin(req, res) {
   }
 
   const uploadId = crypto.randomBytes(16).toString('hex');
-  const dir = stagingDir(uploadId);
+  const dir = stagingDir(vault, uploadId);
   await fsp.mkdir(dir, { mode: 0o700, recursive: true });
   const record = {
     path: clientPath,
@@ -489,14 +593,14 @@ async function handleUploadBegin(req, res) {
     createdAt: Date.now(),
   };
   await writeJsonAtomic(path.join(dir, 'meta.json'), record);
-  staging.set(uploadId, record);
+  vault.staging.set(uploadId, record);
   sendJson(res, 200, { uploadId });
 }
 
-async function handleUploadChunk(req, res, url) {
+async function handleUploadChunk(req, res, url, vault) {
   const uploadId = url.searchParams.get('uploadId') ?? '';
-  const dir = stagingDir(uploadId);
-  const record = staging.get(uploadId);
+  const dir = stagingDir(vault, uploadId);
+  const record = vault.staging.get(uploadId);
   if (!record) throw new HttpError(404, 'Unknown or expired uploadId.');
   const n = Number(url.searchParams.get('n'));
   if (!Number.isInteger(n) || n < 0 || n >= record.chunkCount) {
@@ -537,18 +641,18 @@ function acceptedChunksSync(dir, chunkCount) {
   return accepted.sort((a, b) => a - b);
 }
 
-async function handleUploadStatus(req, res, url) {
+async function handleUploadStatus(req, res, url, vault) {
   const uploadId = url.searchParams.get('uploadId') ?? '';
-  const dir = stagingDir(uploadId);
-  const record = staging.get(uploadId);
+  const dir = stagingDir(vault, uploadId);
+  const record = vault.staging.get(uploadId);
   if (!record) throw new HttpError(404, 'Unknown or expired uploadId.');
   sendJson(res, 200, { accepted: acceptedChunksSync(dir, record.chunkCount), chunkCount: record.chunkCount });
 }
 
-async function handleUploadCommit(req, res, url) {
+async function handleUploadCommit(req, res, url, vault) {
   const uploadId = url.searchParams.get('uploadId') ?? '';
-  const dir = stagingDir(uploadId);
-  const record = staging.get(uploadId);
+  const dir = stagingDir(vault, uploadId);
+  const record = vault.staging.get(uploadId);
   if (!record) throw new HttpError(404, 'Unknown or expired uploadId.');
 
   const accepted = acceptedChunksSync(dir, record.chunkCount);
@@ -562,12 +666,12 @@ async function handleUploadCommit(req, res, url) {
 
   const rawMtime = req.headers['x-client-mtime'] ?? Date.now();
   const { keyId, ver } = parseKeyHeaders(req);
-  const target = path.join(FILES_DIR, ...record.path.split('/'));
-  const tmp = path.join(DATA_DIR, `commit-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const target = path.join(vault.filesDir, ...record.path.split('/'));
+  const tmp = path.join(vault.rootDir, `commit-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
 
   let totalSize = 0;
   let blobHash = '';
-  await withPathLock(record.path, async () => {
+  await withPathLock(`${vault.name}:${record.path}`, async () => {
     // Concatenate parts into one blob under the path lock, hashing on the way.
     const hasher = crypto.createHash('sha256');
     const out = fs.createWriteStream(tmp, { mode: 0o600 });
@@ -596,9 +700,10 @@ async function handleUploadCommit(req, res, url) {
       await fsp.unlink(tmp).catch(() => {});
       throw new HttpError(400, 'Assembled blob exceeds the declared or configured size cap.');
     }
+    await archiveCurrentVersion(vault, record.path, target);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.rename(tmp, target); // atomic publish
-    index.set(record.path, {
+    vault.index.set(record.path, {
       mtime: clampClientMtime(rawMtime),
       size: totalSize,
       hash: blobHash,
@@ -607,25 +712,25 @@ async function handleUploadCommit(req, res, url) {
       ver,
       manifest: record.fileManifest,
     });
-    persistIndex();
+    vault.persistIndex();
   });
 
   await fsp.rm(dir, { recursive: true, force: true });
-  staging.delete(uploadId);
-  const entry = index.get(record.path);
+  vault.staging.delete(uploadId);
+  const entry = vault.index.get(record.path);
   sendJson(res, 200, { path: record.path, ...entry });
 }
 
-async function handleDownload(req, res, url) {
+async function handleDownload(req, res, url, vault) {
   const rawPath = url.searchParams.get('path');
   if (rawPath === null) throw new HttpError(400, 'Missing ?path= parameter.');
   const clientPath = sanitizePath(rawPath);
   if (!clientPath) throw new HttpError(400, 'Invalid file path.');
 
-  const entry = index.get(clientPath);
+  const entry = vault.index.get(clientPath);
   if (!entry || entry.deleted) throw new HttpError(404, 'File not found.');
 
-  const target = path.join(FILES_DIR, ...clientPath.split('/'));
+  const target = path.join(vault.filesDir, ...clientPath.split('/'));
   let stat;
   try {
     // lstat, not stat: a symlink planted inside the files dir must never be
@@ -647,29 +752,30 @@ async function handleDownload(req, res, url) {
   stream.pipe(res);
 }
 
-async function handleDelete(req, res, url) {
+async function handleDelete(req, res, url, vault) {
   const rawPath = url.searchParams.get('path');
   if (rawPath === null) throw new HttpError(400, 'Missing ?path= parameter.');
   const clientPath = sanitizePath(rawPath);
   if (!clientPath) throw new HttpError(400, 'Invalid file path.');
 
-  const entry = index.get(clientPath);
+  const entry = vault.index.get(clientPath);
   if (!entry) throw new HttpError(404, 'Unknown path.');
 
   if (!entry.deleted) {
-    const target = path.join(FILES_DIR, ...clientPath.split('/'));
+    const target = path.join(vault.filesDir, ...clientPath.split('/'));
     // Tombstone: keep the path in the index so every other device learns about
     // the deletion; mtime becomes the deletion time. Version counters and key
     // ids reset — a re-upload after a deletion starts a fresh history.
     const tombstone = { mtime: Date.now(), size: 0, hash: '', deleted: true, keyId: '', ver: 0, manifest: '' };
-    await withPathLock(clientPath, async () => {
+    await withPathLock(`${vault.name}:${clientPath}`, async () => {
+      await archiveCurrentVersion(vault, clientPath, target);
       try {
         await fsp.unlink(target);
       } catch (err) {
         if (err.code !== 'ENOENT') throw err;
       }
-      index.set(clientPath, tombstone);
-      persistIndex();
+      vault.index.set(clientPath, tombstone);
+      vault.persistIndex();
     });
     sendJson(res, 200, { path: clientPath, ...tombstone });
     return;
@@ -679,13 +785,64 @@ async function handleDelete(req, res, url) {
   sendJson(res, 200, { path: clientPath, ...entry });
 }
 
+async function handleVersions(req, res, url, vault) {
+  const rawPath = url.searchParams.get('path');
+  if (rawPath === null) throw new HttpError(400, 'Missing ?path= parameter.');
+  const clientPath = sanitizePath(rawPath);
+  if (!clientPath) throw new HttpError(400, 'Invalid file path.');
+  const versions = await listFileVersions(vault, clientPath);
+  sendJson(res, 200, { path: clientPath, versions });
+}
+
+async function handleRestoreVersion(req, res, url, vault) {
+  const rawPath = url.searchParams.get('path');
+  const id = url.searchParams.get('id') ?? '';
+  if (rawPath === null) throw new HttpError(400, 'Missing ?path= parameter.');
+  const clientPath = sanitizePath(rawPath);
+  if (!clientPath) throw new HttpError(400, 'Invalid file path.');
+  if (!/^\d+-[0-9a-f]{8}$/.test(id)) throw new HttpError(400, 'Malformed version id.');
+
+  const vDir = versionDirForPath(vault, clientPath);
+  const blobSrc = path.join(vDir, `${id}.blob`);
+  const metaSrc = path.join(vDir, `${id}.json`);
+  let snap;
+  try {
+    snap = JSON.parse(await fsp.readFile(metaSrc, 'utf8'));
+    await fsp.lstat(blobSrc);
+  } catch {
+    throw new HttpError(404, 'Version snapshot not found.');
+  }
+
+  const target = path.join(vault.filesDir, ...clientPath.split('/'));
+  const tmp = path.join(vault.rootDir, `restore-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+  let restoredEntry;
+  await withPathLock(`${vault.name}:${clientPath}`, async () => {
+    await archiveCurrentVersion(vault, clientPath, target);
+    await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+    await fsp.copyFile(blobSrc, tmp);
+    await fsp.rename(tmp, target);
+    restoredEntry = {
+      mtime: Date.now(),
+      size: Number(snap.size) || 0,
+      hash: String(snap.hash || ''),
+      deleted: false,
+      keyId: String(snap.keyId || ''),
+      ver: Number(snap.ver) || 0,
+      manifest: String(snap.manifest || ''),
+    };
+    vault.index.set(clientPath, restoredEntry);
+    vault.persistIndex();
+  });
+  sendJson(res, 200, { path: clientPath, ...restoredEntry });
+}
+
 /**
  * GET /api/index with entity-tag conditioning (PROB-6): the ETag is the
  * SHA-256 of the response body, so an unchanged index costs the client one
  * 304 instead of a full re-download and replan on every idle cycle.
  */
-function handleIndex(req, res) {
-  const body = JSON.stringify({ files: Object.fromEntries(index) });
+function handleIndex(req, res, vault) {
+  const body = JSON.stringify({ files: Object.fromEntries(vault.index) });
   const etag = `"${crypto.createHash('sha256').update(body, 'utf8').digest('hex')}"`;
   const inm = String(req.headers['if-none-match'] ?? '');
   if (inm === etag || inm === '*' || inm.replace(/^W\//, '') === etag) {
@@ -702,18 +859,19 @@ function handleIndex(req, res) {
   res.end(body);
 }
 
-function gcTombstones() {  if (!(TOMBSTONE_TTL_DAYS > 0)) return;
+function gcTombstones(vault) {
+  if (!(TOMBSTONE_TTL_DAYS > 0)) return;
   const cutoff = Date.now() - TOMBSTONE_TTL_DAYS * 86400_000;
   let removed = 0;
-  for (const [filePath, entry] of index) {
+  for (const [filePath, entry] of vault.index) {
     if (entry.deleted && entry.mtime < cutoff) {
-      index.delete(filePath);
+      vault.index.delete(filePath);
       removed++;
     }
   }
   if (removed > 0) {
-    persistIndex();
-    console.log(`[gc] removed ${removed} expired tombstone(s)`);
+    vault.persistIndex();
+    console.log(`[gc:${vault.name}] removed ${removed} expired tombstone(s)`);
   }
 }
 
@@ -729,7 +887,8 @@ const server = http.createServer((req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    if (!isAuthorized(req)) {
+    const vault = authorizeRequest(req);
+    if (!vault) {
       if (isAuthThrottled(req.socket.remoteAddress || 'unknown')) {
         return sendJson(res, 429, { error: 'Too many failed attempts — slow down.' });
       }
@@ -738,23 +897,27 @@ const server = http.createServer((req, res) => {
 
     switch (route) {
       case 'GET /api/meta':
-        return sendJson(res, 200, { vaultId: meta.vaultId });
+        return sendJson(res, 200, { vaultId: vault.meta.vaultId });
       case 'GET /api/index':
-        return handleIndex(req, res);
+        return handleIndex(req, res, vault);
       case 'POST /api/upload':
-        return await handleUpload(req, res, url);
+        return await handleUpload(req, res, url, vault);
       case 'POST /api/upload/begin':
-        return await handleUploadBegin(req, res);
+        return await handleUploadBegin(req, res, vault);
       case 'PUT /api/upload/chunk':
-        return await handleUploadChunk(req, res, url);
+        return await handleUploadChunk(req, res, url, vault);
       case 'GET /api/upload/status':
-        return await handleUploadStatus(req, res, url);
+        return await handleUploadStatus(req, res, url, vault);
       case 'POST /api/upload/commit':
-        return await handleUploadCommit(req, res, url);
+        return await handleUploadCommit(req, res, url, vault);
       case 'GET /api/download':
-        return await handleDownload(req, res, url);
+        return await handleDownload(req, res, url, vault);
       case 'DELETE /api/delete':
-        return await handleDelete(req, res, url);
+        return await handleDelete(req, res, url, vault);
+      case 'GET /api/versions':
+        return await handleVersions(req, res, url, vault);
+      case 'POST /api/restore-version':
+        return await handleRestoreVersion(req, res, url, vault);
       default:
         return sendJson(res, 404, { error: 'Not found' });
     }
@@ -775,15 +938,22 @@ server.requestTimeout = 30 * 60_000;
 // ------------------------------------------------------------------ main ----
 
 async function main() {
-  await cleanupTmpFiles();
-  await loadState();
+  for (const vault of VAULTS.values()) {
+    await cleanupTmpFiles(vault);
+    await loadState(vault);
+  }
   if (TOMBSTONE_TTL_DAYS > 0) {
-    gcTombstones();
-    setInterval(gcTombstones, 24 * 3600 * 1000).unref();
+    const runGc = () => {
+      for (const vault of VAULTS.values()) gcTombstones(vault);
+    };
+    runGc();
+    setInterval(runGc, 24 * 3600 * 1000).unref();
   }
   server.listen(PORT, HOST, () => {
     console.log(`[obsidian-e2ee-sync] listening on http://${HOST}:${PORT}`);
-    console.log(`[obsidian-e2ee-sync] data dir: ${DATA_DIR} (${index.size} index entries, vaultId ${meta.vaultId.slice(0, 8)}…)`);
+    for (const vault of VAULTS.values()) {
+      console.log(`[obsidian-e2ee-sync] vault "${vault.name}": ${vault.rootDir} (${vault.index.size} entries, vaultId ${vault.meta.vaultId.slice(0, 8)}…)`);
+    }
     console.log('[obsidian-e2ee-sync] terminate TLS with nginx + HTTPS before exposing this to the internet');
   });
 }
