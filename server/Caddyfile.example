@@ -1,0 +1,12 @@
+# Automatic HTTPS reverse proxy for Obsidian E2EE Sync using Caddy.
+# Replace sync.example.com with your domain (DNS A/AAAA record must point here).
+
+sync.example.com {
+	request_body {
+		max_size 256MB
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+}

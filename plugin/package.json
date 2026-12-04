@@ -1,6 +1,6 @@
 {
   "name": "obsidian-e2ee-sync",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "File-by-file E2EE (AES-GCM + PBKDF2) vault sync to your own server. Desktop & mobile.",
   "main": "main.js",
   "type": "module",
@@ -18,9 +18,11 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^20.12.12",
+    "@types/qrcode-generator": "^0.0.16",
     "builtin-modules": "^4.0.0",
     "esbuild": "^0.21.5",
     "obsidian": "^1.14.4",
+    "qrcode-generator": "^2.0.4",
     "tslib": "^2.6.2",
     "typescript": "^5.4.5"
   }

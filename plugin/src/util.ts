@@ -188,3 +188,44 @@ export function computeLineDiff(remoteText: string, localText: string, maxLines 
   if (compact.length <= maxLines) return compact;
   return [...compact.slice(0, maxLines), { kind: 'ctx', text: `… (${compact.length - maxLines} more diff lines)` }];
 }
+
+// ------------------------------------------------ ignore & conflict helpers
+
+/** Append a file or folder path to newline-separated ignorePatterns without duplicates. */
+export function appendIgnorePattern(
+  existing: string,
+  targetPath: string,
+  isFolder: boolean,
+): { next: string; added: boolean; pattern: string } {
+  const clean = targetPath.replace(/^\/+|\/+$/g, '');
+  const pattern = isFolder ? `${clean}/` : clean;
+  const lines = existing.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.includes(pattern)) {
+    return { next: existing, added: false, pattern };
+  }
+  const base = existing.replace(/\s+$/, '');
+  return {
+    next: base ? `${base}\n${pattern}` : pattern,
+    added: true,
+    pattern,
+  };
+}
+
+const CONFLICT_MARKER_RE = /^(.*)_conflict_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?(\.[^./]+)?$/;
+
+/** Identify conflict copies created by E2EE Sync (`*_conflict_YYYY-MM-DD_HH-mm-ss*`). */
+export function findConflictCopies<T extends { path: string }>(
+  files: readonly T[],
+): Array<{ file: T; originalPath: string }> {
+  const out: Array<{ file: T; originalPath: string }> = [];
+  for (const file of files) {
+    const slash = file.path.lastIndexOf('/');
+    const dir = slash >= 0 ? file.path.slice(0, slash + 1) : '';
+    const name = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+    const m = CONFLICT_MARKER_RE.exec(name);
+    if (m) {
+      out.push({ file, originalPath: `${dir}${m[1]}${m[2] ?? ''}` });
+    }
+  }
+  return out;
+}

@@ -197,6 +197,21 @@ async function run() {
   );
   equal(pendingCount, 2, 'countPendingRemoteChanges counts changed + deleted non-ignored files only');
 
+  const ign1 = utilMod.appendIgnorePattern('*.tmp', 'private/sub', true);
+  equal(ign1.added, true, 'appendIgnorePattern adds new folder pattern');
+  equal(ign1.next, '*.tmp\nprivate/sub/', 'appendIgnorePattern appends trailing slash for folders');
+  const ign2 = utilMod.appendIgnorePattern(ign1.next, 'private/sub', true);
+  equal(ign2.added, false, 'appendIgnorePattern deduplicates existing pattern');
+
+  const copies = utilMod.findConflictCopies([
+    { path: 'notes/a.md' },
+    { path: 'notes/a_conflict_2026-12-05_00-15-00.md' },
+    { path: 'img_conflict_2026-12-05_00-15-00_2.png' },
+  ]);
+  equal(copies.length, 2, 'findConflictCopies finds timestamped conflict copies');
+  equal(copies[0].originalPath, 'notes/a.md', 'restores original path for nested md copy');
+  equal(copies[1].originalPath, 'img.png', 'restores original path for numbered png copy');
+
   finish('ux.spec');
 }
 

@@ -9,10 +9,74 @@
 
 import { Modal, Notice, PluginSettingTab } from 'obsidian';
 import type { App, Setting, SettingDefinitionItem } from 'obsidian';
+import * as qrcodeNs from 'qrcode-generator';
+const qrcode = (qrcodeNs as unknown as { default?: typeof qrcodeNs }).default ?? qrcodeNs;
 import { SyncApi } from './api';
 import { deriveKey, deriveKeyMaterial, saltFromVaultId, toHex } from './crypto';
 import type E2eeSyncPlugin from './main';
 import { decodeConnectionProfile, encodeConnectionProfile, errorMessage, validateServerUrl } from './util';
+
+class SetupQrModal extends Modal {
+  constructor(app: App, private readonly code: string) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText('E2EE Sync: connection setup');
+    this.contentEl.createEl('p', {
+      text: 'Scan this QR code or copy the setup string to another device (excludes your E2EE password).',
+      cls: 'setting-item-description',
+    });
+
+    const qr = qrcode(0, 'M');
+    qr.addData(this.code);
+    qr.make();
+    const count = qr.getModuleCount();
+    const pad = 2;
+    const size = count + pad * 2;
+
+    const wrap = this.contentEl.createDiv({ cls: 'e2ee-qr-wrap' });
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+    svg.setAttribute('width', '220');
+    svg.setAttribute('height', '220');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', 'Connection setup QR code');
+
+    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    bg.setAttribute('width', String(size));
+    bg.setAttribute('height', String(size));
+    bg.setAttribute('fill', '#ffffff');
+    svg.appendChild(bg);
+
+    for (let r = 0; r < count; r++) {
+      for (let c = 0; c < count; c++) {
+        if (!qr.isDark(r, c)) continue;
+        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        rect.setAttribute('x', String(c + pad));
+        rect.setAttribute('y', String(r + pad));
+        rect.setAttribute('width', '1');
+        rect.setAttribute('height', '1');
+        rect.setAttribute('fill', '#000000');
+        svg.appendChild(rect);
+      }
+    }
+    wrap.appendChild(svg);
+
+    const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
+    const closeBtn = row.createEl('button', { text: 'Close' });
+    const copyBtn = row.createEl('button', { text: 'Copy code', cls: 'mod-cta' });
+    closeBtn.onclick = () => this.close();
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(this.code);
+        new Notice('E2EE Sync: setup code copied to clipboard.', 3500);
+      } catch (error) {
+        new Notice(`E2EE Sync: copy failed — ${errorMessage(error)}`, 6000);
+      }
+    };
+  }
+}
 
 class ImportSetupModal extends Modal {
   constructor(app: App, private readonly onImport: (raw: string) => Promise<void>) {
@@ -25,10 +89,9 @@ class ImportSetupModal extends Modal {
       text: 'Paste the "e2ee-sync-v1:..." setup code copied from another device. You will still enter your E2EE password separately.',
     });
     const input = this.contentEl.createEl('textarea', {
+      cls: 'e2ee-setup-textarea',
       attr: { rows: '3', placeholder: 'e2ee-sync-v1:...' },
     });
-    input.style.width = '100%';
-    input.style.marginBottom = '12px';
     const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
     const cancel = row.createEl('button', { text: 'Cancel' });
     const apply = row.createEl('button', { text: 'Import', cls: 'mod-cta' });
@@ -305,6 +368,11 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
                     });
                     this.restoreBtn = btn.buttonEl;
                   });
+                  setting.addButton((btn) => {
+                    btn.setButtonText('Conflict copies').onClick(() => {
+                      this.plugin.openConflictCopiesManager();
+                    });
+                  });
                   this.refreshActionButtons();
                   const unsub = this.plugin.onStatusChange(() => this.refreshActionButtons());
                   return () => {
@@ -360,10 +428,10 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
     }
     try {
       const code = encodeConnectionProfile({ serverUrl: url, apiToken: token });
-      await navigator.clipboard.writeText(code);
-      new Notice('E2EE Sync: setup code copied to clipboard (E2EE password not included).', 4000);
+      await navigator.clipboard.writeText(code).catch(() => {});
+      new SetupQrModal(this.app, code).open();
     } catch (error) {
-      new Notice(`E2EE Sync: could not copy setup code — ${errorMessage(error)}`, 6000);
+      new Notice(`E2EE Sync: could not generate setup code — ${errorMessage(error)}`, 6000);
     }
   }
 

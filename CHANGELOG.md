@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.10] — 2026-12-05
+
+### Added
+
+- **Server version history UI.** Added `Restore previous version of active note` command and `VersionHistoryModal` to list and restore server-archived snapshots (`GET /api/versions`, `POST /api/restore-version`).
+- **Context-menu exclusion & conflict-copy manager.** Added `Exclude from E2EE Sync` in the file/folder context menu, plus `Manage conflict copies` modal (command & **Advanced → Maintenance**) to inspect or trash `*_conflict_*` files.
+- **QR code onboarding.** `Copy setup` now renders an SVG QR code modal (`SetupQrModal`) alongside clipboard copy.
+- **Server ops templates.** Added `server/Caddyfile.example` (automatic HTTPS) and `tools/backup-data.sh` (encrypted `DATA_DIR` backup).
+
+### Fixed
+
+- **Obsidian review lint (`no-static-styles-assignment`).** Replaced inline `input.style.*` assignments in `ImportSetupModal` with `.e2ee-setup-textarea` in `styles.css`.
+
 ## [0.3.9] — 2026-12-05
 
 ### Added

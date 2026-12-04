@@ -8,9 +8,10 @@
  * (mass-deletion confirmation, per-session E2EE password).
  */
 
-import { Modal, Notice, Plugin, TFile, setIcon } from 'obsidian';
+import { Modal, Notice, Plugin, TFile, TFolder, setIcon } from 'obsidian';
 import type { App } from 'obsidian';
 import { SyncApi } from './api';
+import type { RemoteVersionInfo } from './api';
 import { SyncEngine, canonicalPath, countPendingRemoteChanges } from './syncEngine';
 import type { ConflictInfo, ConflictResolution, SyncSummary } from './syncEngine';
 import { currentConnectionInfo, isAutoSyncAllowed } from './connection';
@@ -18,7 +19,7 @@ import { E2eeSyncSettingTab } from './settings';
 import { DEFAULT_CONFIG_SYNC, DEFAULT_SETTINGS } from './types';
 import type { PluginData, PluginSettings, SyncRecord, SyncStatus } from './types';
 import type { ProgressLike } from './util';
-import { errorMessage, formatProgress } from './util';
+import { appendIgnorePattern, errorMessage, findConflictCopies, formatProgress } from './util';
 
 const STARTUP_SYNC_DELAY_MS = 4000;
 
@@ -241,6 +242,117 @@ class ConflictModal extends Modal {
   }
 }
 
+/** Server-side archived version picker for the active note. */
+class VersionHistoryModal extends Modal {
+  private restoring = false;
+
+  constructor(
+    app: App,
+    private readonly filePath: string,
+    private readonly versions: RemoteVersionInfo[],
+    private readonly onRestore: (versionId: string) => Promise<void>,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(`E2EE Sync: version history — ${this.filePath}`);
+    if (this.versions.length === 0) {
+      this.contentEl.createEl('p', {
+        text: 'No archived versions found on the server for this file.',
+      });
+      return;
+    }
+    this.contentEl.createEl('p', {
+      text: 'Restoring replaces the current local and server copy with the selected snapshot (the current file is archived first).',
+      cls: 'setting-item-description',
+    });
+    const list = this.contentEl.createDiv({ cls: 'e2ee-version-list' });
+    for (const v of this.versions) {
+      const row = list.createDiv({ cls: 'e2ee-version-row' });
+      const when = new Date(v.archivedAt || v.mtime).toLocaleString();
+      row.createDiv({ text: `${when} · ${v.size} B (v${v.ver || 0})` });
+      const btn = row.createEl('button', { text: 'Restore' });
+      btn.onclick = async () => {
+        if (this.restoring) return;
+        this.restoring = true;
+        btn.disabled = true;
+        btn.textContent = 'Restoring…';
+        try {
+          await this.onRestore(v.id);
+          this.close();
+        } catch {
+          this.restoring = false;
+          btn.disabled = false;
+          btn.textContent = 'Restore';
+        }
+      };
+    }
+  }
+}
+
+/** Manager for *_conflict_* copies left in the vault. */
+class ConflictCopiesModal extends Modal {
+  constructor(
+    app: App,
+    private readonly items: Array<{ file: TFile; originalPath: string }>,
+    private readonly onDelete: (files: TFile[]) => Promise<void>,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText('E2EE Sync: conflict copies');
+    if (this.items.length === 0) {
+      this.contentEl.createEl('p', { text: 'No conflict copies found in this vault.' });
+      return;
+    }
+    this.contentEl.createEl('p', {
+      text: `Found ${this.items.length} conflict copy file(s). Open them to compare or delete unneeded copies.`,
+      cls: 'setting-item-description',
+    });
+    const list = this.contentEl.createDiv({ cls: 'e2ee-version-list' });
+    for (const item of this.items) {
+      const row = list.createDiv({ cls: 'e2ee-version-row' });
+      const info = row.createDiv();
+      info.createDiv({ text: item.file.path });
+      info.createDiv({
+        text: `Original: ${item.originalPath} · ${item.file.stat.size} B`,
+        cls: 'setting-item-description',
+      });
+      const actions = row.createDiv({ cls: 'e2ee-row-actions' });
+      const openBtn = actions.createEl('button', { text: 'Open' });
+      openBtn.onclick = () => {
+        void this.app.workspace.getLeaf(true).openFile(item.file);
+        this.close();
+      };
+      const delBtn = actions.createEl('button', { text: 'Delete', cls: 'mod-warning' });
+      delBtn.onclick = async () => {
+        delBtn.disabled = true;
+        delBtn.textContent = 'Deleting…';
+        await this.onDelete([item.file]);
+        row.remove();
+      };
+    }
+    const footer = this.contentEl.createDiv({ cls: 'modal-button-container' });
+    const closeBtn = footer.createEl('button', { text: 'Close' });
+    const deleteAllBtn = footer.createEl('button', { text: 'Delete all', cls: 'mod-warning' });
+    closeBtn.onclick = () => this.close();
+    deleteAllBtn.onclick = async () => {
+      const ok = await confirmDialog(
+        this.app,
+        'Delete all conflict copies?',
+        `Move ${this.items.length} conflict copy file(s) to trash?`,
+        'Delete all',
+      );
+      if (!ok) return;
+      deleteAllBtn.disabled = true;
+      await this.onDelete(this.items.map((i) => i.file));
+      this.close();
+    };
+  }
+}
+
 export interface SyncLogEntry {
   time: string;
   status: SyncStatus;
@@ -412,6 +524,50 @@ export default class E2eeSyncPlugin extends Plugin {
       name: 'Restore from server',
       callback: () => void this.runRestoreFromServer(),
     });
+
+    this.addCommand({
+      id: 'restore-note-version',
+      name: 'Restore previous version of active note',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file) return false;
+        if (!checking) void this.runRestoreNoteVersion(file);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'manage-conflict-copies',
+      name: 'Manage conflict copies',
+      callback: () => this.openConflictCopiesManager(),
+    });
+
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu, abstractFile) => {
+        if (!(abstractFile instanceof TFile) && !(abstractFile instanceof TFolder)) return;
+        const cfgPrefix = `${this.app.vault.configDir}/`;
+        if (abstractFile.path === this.app.vault.configDir || abstractFile.path.startsWith(cfgPrefix)) return;
+        menu.addItem((item) => {
+          item
+            .setTitle('Exclude from E2EE Sync')
+            .setIcon('eye-off')
+            .onClick(async () => {
+              const res = appendIgnorePattern(
+                this.settings.ignorePatterns,
+                abstractFile.path,
+                abstractFile instanceof TFolder,
+              );
+              if (!res.added) {
+                new Notice(`E2EE Sync: "${res.pattern}" is already excluded.`, 3500);
+                return;
+              }
+              this.settings.ignorePatterns = res.next;
+              await this.saveSettings();
+              new Notice(`E2EE Sync: excluded "${res.pattern}" from sync.`, 4000);
+            });
+        });
+      }),
+    );
 
     // Event subscriptions happen only once the vault is fully loaded,
     // otherwise initial indexing would masquerade as thousands of edits.
@@ -773,6 +929,55 @@ export default class E2eeSyncPlugin extends Plugin {
         (result.failures > 0 ? `, ${result.failures} failed.` : '.'),
       result.failures > 0 ? 7000 : 4000,
     );
+  }
+
+  /** Fetch archived server snapshots for a note and open the picker modal. */
+  async runRestoreNoteVersion(file: TFile): Promise<void> {
+    if (!this.isConfigured()) {
+      new Notice('E2EE Sync: configure Server URL, API token, and E2EE password first.', 6000);
+      return;
+    }
+    if (this.engine.isBusy) {
+      new Notice('E2EE Sync: another sync operation is already in progress.', 3500);
+      return;
+    }
+    const notice = new Notice(`E2EE Sync: loading version history for ${file.name}…`, 0);
+    try {
+      const versions = await this.engine.listRemoteVersions(file.path);
+      notice.hide();
+      new VersionHistoryModal(this.app, file.path, versions, async (versionId) => {
+        const restoreNotice = new Notice(`E2EE Sync: restoring ${file.name}…`, 0);
+        try {
+          await this.engine.restoreRemoteVersion(file.path, versionId);
+          restoreNotice.setMessage(`E2EE Sync: restored "${file.path}".`);
+          window.setTimeout(() => restoreNotice.hide(), 4000);
+        } catch (error) {
+          restoreNotice.setMessage(`E2EE Sync: restore failed — ${errorMessage(error)}`);
+          window.setTimeout(() => restoreNotice.hide(), 7000);
+          throw error;
+        }
+      }).open();
+    } catch (error) {
+      notice.setMessage(`E2EE Sync: could not load versions — ${errorMessage(error)}`);
+      window.setTimeout(() => notice.hide(), 7000);
+    }
+  }
+
+  /** Find and manage *_conflict_* copies in the vault. */
+  openConflictCopiesManager(): void {
+    const matches = findConflictCopies(this.app.vault.getFiles());
+    new ConflictCopiesModal(this.app, matches, async (files) => {
+      let deleted = 0;
+      for (const f of files) {
+        try {
+          await this.app.fileManager.trashFile(f);
+          deleted++;
+        } catch {
+          /* skip individual failures */
+        }
+      }
+      new Notice(`E2EE Sync: moved ${deleted} conflict copy file(s) to trash.`, 4000);
+    }).open();
   }
 
   /** (Re)install the periodic sync timer; minutes <= 0 disables it. */

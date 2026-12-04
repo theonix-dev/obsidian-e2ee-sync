@@ -47,6 +47,7 @@
 import { TFile, TFolder, normalizePath } from 'obsidian';
 import type { App } from 'obsidian';
 import { ApiError, SyncApi } from './api';
+import type { RemoteVersionInfo } from './api';
 
 // Re-exported so embedders and specs can classify engine failures without a
 // second module instance of the api layer.
@@ -2357,6 +2358,77 @@ export class SyncEngine {
     if (force || this.journalOpsSinceFlush > 0) {
       this.journalOpsSinceFlush = 0;
       await this.ctx.persist();
+    }
+  }
+
+  /** List server-archived ciphertext snapshots for a vault path. */
+  async listRemoteVersions(path: string): Promise<RemoteVersionInfo[]> {
+    const settings = this.ctx.getSettings();
+    const password = this.passwordOverride ?? settings.encryptionPassword;
+    if (!settings.serverUrl || !settings.apiToken || !password) {
+      throw new Error('Set Server URL, API token, and E2EE password in settings first.');
+    }
+    const api = this.ensureApi(settings);
+    return api.listVersions(canonicalPath(path));
+  }
+
+  /** Restore a specific server-archived version and pull it into the local vault. */
+  async restoreRemoteVersion(path: string, versionId: string): Promise<void> {
+    const settings = this.ctx.getSettings();
+    const password = this.passwordOverride ?? settings.encryptionPassword;
+    if (!settings.serverUrl || !settings.apiToken || !password) {
+      throw new Error('Set Server URL, API token, and E2EE password in settings first.');
+    }
+    if (this.isBusy) {
+      throw new Error('Another sync operation is already in progress.');
+    }
+    this.running = true;
+    try {
+      const cPath = canonicalPath(path);
+      const api = this.ensureApi(settings);
+      const restored = await api.restoreVersion(cPath, versionId);
+      const { index } = await api.getIndex();
+      const setup = await this.ensureSetup(api, password, index);
+      const packet = await api.download(cPath);
+      let plaintext: ArrayBuffer;
+      let packetVersion: number;
+      if (restored.manifest && restored.manifest.length === 64) {
+        const res = await setup.crypto.decryptChunked(packet, cPath, hexToBytes(restored.manifest));
+        plaintext = res.plaintext;
+        packetVersion = res.version;
+      } else {
+        const res = await setup.crypto.decrypt(packet, cPath);
+        plaintext = res.plaintext;
+        packetVersion = res.version ?? 0;
+      }
+
+      const existing = this.ctx.app.vault.getAbstractFileByPath(cPath);
+      this.beginIgnore(cPath);
+      try {
+        if (existing instanceof TFile) {
+          await this.ctx.app.vault.modifyBinary(existing, plaintext);
+        } else {
+          await this.ensureParentFolder(cPath);
+          await this.ctx.app.vault.createBinary(cPath, plaintext);
+        }
+      } catch (error) {
+        this.ignorePaths.delete(cPath);
+        throw error;
+      }
+      const written = this.ctx.app.vault.getAbstractFileByPath(cPath);
+      const entry: SyncRecord = {
+        localMtime: written instanceof TFile ? written.stat.mtime : Date.now(),
+        remoteHash: restored.hash,
+        remoteMtime: restored.mtime,
+        remoteVersion: packetVersion,
+      };
+      this.setMergeBase(cPath, entry, plaintext);
+      this.putRecord(cPath, entry);
+      this.markJournalDirty();
+      await this.flushJournal(true);
+      this.ctx.setStatus('synced', `restored ${cPath}`);
+    } finally {
+      this.running = false;
     }
   }
 }

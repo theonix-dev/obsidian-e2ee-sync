@@ -46,6 +46,18 @@ export interface IndexResult {
   notModified: boolean;
 }
 
+export interface RemoteVersionInfo {
+  id: string;
+  path: string;
+  mtime: number;
+  size: number;
+  hash: string;
+  keyId: string;
+  ver: number;
+  manifest: string;
+  archivedAt: number;
+}
+
 export class SyncApi {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -321,6 +333,22 @@ export class SyncApi {
   /** Delete a path server-side; the server keeps a tombstone in its index. */
   async deleteFile(path: string): Promise<RemoteFileInfo> {
     const response = await this.request('DELETE', this.buildUrl('/api/delete', { path }));
+    return this.parseJson<RemoteFileInfo>(response);
+  }
+
+  /** List archived server-side ciphertext snapshots for a path. */
+  async listVersions(path: string): Promise<RemoteVersionInfo[]> {
+    const response = await this.request('GET', this.buildUrl('/api/versions', { path }));
+    const data = this.parseJson<{ versions?: RemoteVersionInfo[] }>(response);
+    return Array.isArray(data.versions) ? data.versions : [];
+  }
+
+  /** Restore a specific archived server-side snapshot as the live file. */
+  async restoreVersion(path: string, id: string): Promise<RemoteFileInfo> {
+    const response = await this.request(
+      'POST',
+      this.buildUrl('/api/restore-version', { path, id }),
+    );
     return this.parseJson<RemoteFileInfo>(response);
   }
 

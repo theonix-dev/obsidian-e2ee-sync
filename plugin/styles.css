@@ -92,3 +92,37 @@
 .e2ee-sync-log-row:last-child {
   border-bottom: none;
 }
+
+/* Version history, conflict copies, and QR onboarding */
+
+.e2ee-version-list {
+  max-height: 260px;
+  overflow: auto;
+  margin-bottom: 12px;
+}
+
+.e2ee-version-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.e2ee-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.e2ee-qr-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0;
+}
+
+.e2ee-setup-textarea {
+  width: 100%;
+  margin-bottom: 12px;
+}
