@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.8] — 2026-12-04
+
+### Fixed
+
+- **Removed deprecated `PluginSettingTab.display()`.** Replaced `display()`/`hide()` with declarative `SettingDefinitionRender` (`render`) callbacks in `getSettingDefinitions()`, resolving the Obsidian community review warning (`obsidianmd/settings-tab/no-deprecated-display`).
+- **Mobile password input & visibility toggle.** Added `autocapitalize="off"`, `autocorrect="off"`, `autocomplete="off"`, `spellcheck={false}`, and a `Show`/`Hide` toggle on `API token`, `E2EE password`, and password modals.
+- **Verifier tombstone & password recovery fixes.** `checkVerifier()` now ignores deleted verifier tombstones, reports `local key` vs `server` `keyId` fingerprints on mismatch, and persists recovered passwords via `onPasswordRecovered`.
+- **E2EE password check in Test Connection.** `Test connection` now verifies the local `keyId` against the server's live entries and reports `E2EE password verified` or the exact key mismatch.
+
 ## [0.3.7] — 2026-12-04
 
 ### Added
