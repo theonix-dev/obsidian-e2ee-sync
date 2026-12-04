@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.7] — 2026-12-04
+
+### Added
+
+- **UI/UX & feedback guidelines (`AGENTS.md`).** Documented Zero Silent Actions, Mandatory UI State Matrix, Feedback Channel Routing, and concurrency guardrails for all plugin actions.
+
+### Fixed
+
+- **Zero silent actions & persistent progress notices.** Manual sync, integrity verification, repair, restore from server, and key rotation now guard against concurrent runs (`SyncEngine.isBusy`) and use a persistent `Notice` updated in place with live progress and concrete outcomes (with `3.5–4s` success and `7–8s` error durations).
+- **Immediate loading states & settings ergonomics.** `SyncEngine.runFullSync()` emits `'syncing'` before `getIndex()`/PBKDF2 derivation; `Test connection` and `Sync now` in settings show `"Testing…"` / `"Syncing…"`, disable during active operations or incomplete/invalid configuration, and report connection latency in `ms`.
+- **Status Bar timestamps & error deduplication.** The Status Bar now displays `synced HH:MM` with hover tooltips (`aria-label`/`title`) and deduplicates repeated background error/offline notices until a sync succeeds or a manual action runs.
+- **Modal Esc/backdrop deadlock.** `PasswordPromptModal` and `promptForChangedPassword()` now resolve `null` in `onClose()` so dismissing with Esc never leaves `SyncEngine.running` stuck.
+- **Human-readable API errors.** `SyncApi` maps `401`/`403`/`404`/`413`/`429`/`5xx`, timeouts, and network failures to clear causes with actionable next steps.
+
 ## [0.3.6] — 2026-12-01
 
 ### Fixed
