@@ -113,6 +113,8 @@ const CHUNKED_ABOVE_BYTES = 16 * 1024 * 1024;
 const CHUNK_PLAINTEXT_BYTES = 8 * 1024 * 1024;
 /** Per-chunk network retries (network-level failures only), with backoff. */
 const CHUNK_RETRIES = 2;
+/** Concurrent chunk uploads per large file. */
+const CHUNK_UPLOAD_CONCURRENCY = 4;
 /** Server-side staging cap (server.js: chunkCount <= 100000). */
 const MAX_STAGING_CHUNKS = 100_000;
 /** IMP-7: journal bound for stored chunk hashes (~128 KiB per record). */
@@ -462,6 +464,33 @@ export function rollbackReason(
     );
   }
   return null;
+}
+
+/**
+ * Lightweight count of remote changes relative to the local journal, without
+ * requiring the E2EE password (used in locked session-only mode).
+ */
+export function countPendingRemoteChanges(
+  remoteFiles: Record<string, RemoteFileInfo>,
+  journal: Record<string, SyncRecord>,
+  configJournal?: Record<string, SyncRecord>,
+): number {
+  let count = 0;
+  for (const [rawPath, info] of Object.entries(remoteFiles)) {
+    if (!info) continue;
+    const path = canonicalPath(rawPath);
+    if (isVerifierPath(path)) continue;
+    const rec = path.startsWith('config/')
+      ? configJournal?.[path]
+      : journal[path];
+    if (rec?.ignored) continue;
+    if (info.deleted) {
+      if (rec) count++;
+    } else if (!rec || rec.remoteHash !== info.hash) {
+      count++;
+    }
+  }
+  return count;
 }
 
 // --------------------------------------------------------------- engine ----
@@ -1108,19 +1137,56 @@ export class SyncEngine {
       manifestInput.set(h, i * 32);
     }
     const fileManifest = await sha256Bytes(manifestInput);
+    const manifestHex = toHex(fileManifest);
     manifestInput = new Uint8Array(0); // release the intermediate buffer
 
-    const { uploadId } = await setup.api.beginUpload({
-      path,
-      // Declared assembled-size bound: plaintext + per-chunk header/tag
-      // overhead. The server rejects assemblies that would exceed it (or its
-      // own MAX_FILE_BYTES, whichever is smaller).
-      totalBytes: plaintext.byteLength + slices.length * 128,
-      chunkCount: slices.length,
-      fileManifest: toHex(fileManifest),
-    });
+    // Resume an interrupted chunked upload if the manifest matches and the
+    // server still holds the staging directory; otherwise open a new upload.
+    const existingRecord = this.recordFor(path);
+    let uploadId: string | null = null;
+    let accepted = new Set<number>();
+    if (existingRecord?.pendingUpload?.manifest === manifestHex) {
+      try {
+        const status = await setup.api.uploadStatus(existingRecord.pendingUpload.uploadId);
+        if (status.chunkCount === slices.length) {
+          uploadId = existingRecord.pendingUpload.uploadId;
+          accepted = new Set(status.accepted);
+        }
+      } catch {
+        uploadId = null;
+      }
+    }
 
+    if (!uploadId) {
+      const begun = await setup.api.beginUpload({
+        path,
+        // Declared assembled-size bound: plaintext + per-chunk header/tag
+        // overhead. The server rejects assemblies that would exceed it (or its
+        // own MAX_FILE_BYTES, whichever is smaller).
+        totalBytes: plaintext.byteLength + slices.length * 128,
+        chunkCount: slices.length,
+        fileManifest: manifestHex,
+      });
+      uploadId = begun.uploadId;
+      if (existingRecord) {
+        existingRecord.pendingUpload = { uploadId, manifest: manifestHex };
+        this.putRecord(path, existingRecord);
+        this.markJournalDirty();
+        await this.flushJournal(true);
+      }
+    }
+
+    let completedChunks = accepted.size;
+    if (completedChunks > 0) {
+      this.emitProgress({ index: completedChunks, count: slices.length });
+    }
+    const pendingIndices: number[] = [];
     for (let i = 0; i < slices.length; i++) {
+      if (!accepted.has(i)) pendingIndices.push(i);
+    }
+
+    const activeUploadId = uploadId;
+    await this.runPool(pendingIndices, CHUNK_UPLOAD_CONCURRENCY, async (i) => {
       const [o, end] = slices[i];
       // slice().buffer copies the view into an exact-size standalone buffer,
       // giving the plaintext chunk the same isolation Web Crypto expects.
@@ -1128,16 +1194,19 @@ export class SyncEngine {
       const packet = await setup.crypto.encryptChunk(
         chunkPlain.buffer as ArrayBuffer, setup.salt, path, version, i, fileManifest,
       );
-      await this.putChunkWithRetry(setup, uploadId, i, packet);
-      // IMP-3: per-file percentage while a large upload is in flight.
-      this.emitProgress({ index: i + 1, count: slices.length });
-    }
+      await this.putChunkWithRetry(setup, activeUploadId, i, packet);
+      completedChunks++;
+      this.emitProgress({ index: completedChunks, count: slices.length });
+    });
 
-    const entry = await setup.api.commitUpload(uploadId, {
+    const entry = await setup.api.commitUpload(activeUploadId, {
       clientMtime,
       keyId: setup.keyIdHex,
       fileVersion: version,
     });
+    if (existingRecord?.pendingUpload) {
+      delete existingRecord.pendingUpload;
+    }
     return { entry, chunkHashes };
   }
 

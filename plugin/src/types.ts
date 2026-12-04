@@ -65,6 +65,8 @@ export interface SyncRecord {
    * for single-shot uploads and over-cap files.
    */
   baseChunkHashes?: string[];
+  /** Staged chunked upload in progress (enables resume across interrupted syncs). */
+  pendingUpload?: { uploadId: string; manifest: string };
 }
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'offline';

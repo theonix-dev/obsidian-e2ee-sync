@@ -29,9 +29,6 @@ __export(main_exports, {
 module.exports = __toCommonJS(main_exports);
 var import_obsidian4 = require("obsidian");
 
-// src/syncEngine.ts
-var import_obsidian2 = require("obsidian");
-
 // src/api.ts
 var import_obsidian = require("obsidian");
 var DEFAULT_TIMEOUT_MS = 3e4;
@@ -281,6 +278,9 @@ var SyncApi = class {
     return { fileCount: live, vaultId: meta.vaultId, serverKeyIds: [...keyIds] };
   }
 };
+
+// src/syncEngine.ts
+var import_obsidian2 = require("obsidian");
 
 // src/crypto.ts
 var PBKDF2_ITERATIONS = 21e4;
@@ -1221,6 +1221,7 @@ var MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 var CHUNKED_ABOVE_BYTES = 16 * 1024 * 1024;
 var CHUNK_PLAINTEXT_BYTES = 8 * 1024 * 1024;
 var CHUNK_RETRIES = 2;
+var CHUNK_UPLOAD_CONCURRENCY = 4;
 var MAX_STAGING_CHUNKS = 1e5;
 var MAX_BASE_CHUNK_HASHES = 2048;
 var EXCLUDED_PREFIXES = [".trash/"];
@@ -1351,6 +1352,22 @@ function rollbackReason(recordVersion, packetVersion) {
     return `Rollback detected: the file arrived as version ${packetVersion}, but this device already synced version ${recordVersion} \u2014 refusing to overwrite local state.`;
   }
   return null;
+}
+function countPendingRemoteChanges(remoteFiles, journal, configJournal) {
+  let count = 0;
+  for (const [rawPath, info] of Object.entries(remoteFiles)) {
+    if (!info) continue;
+    const path = canonicalPath(rawPath);
+    if (isVerifierPath(path)) continue;
+    const rec = path.startsWith("config/") ? configJournal == null ? void 0 : configJournal[path] : journal[path];
+    if (rec == null ? void 0 : rec.ignored) continue;
+    if (info.deleted) {
+      if (rec) count++;
+    } else if (!rec || rec.remoteHash !== info.hash) {
+      count++;
+    }
+  }
+  return count;
 }
 var _SyncEngine = class _SyncEngine {
   constructor(ctx) {
@@ -1887,6 +1904,7 @@ var _SyncEngine = class _SyncEngine {
    * for the journal's delta planning.
    */
   async encryptAndUpload(setup, path, plaintext, clientMtime, version) {
+    var _a;
     const bytes = new Uint8Array(plaintext);
     if (plaintext.byteLength <= CHUNKED_ABOVE_BYTES) {
       const packet = await setup.crypto.encrypt(plaintext, setup.salt, path, version);
@@ -1918,17 +1936,50 @@ var _SyncEngine = class _SyncEngine {
       manifestInput.set(h, i * 32);
     }
     const fileManifest = await sha256Bytes(manifestInput);
+    const manifestHex = toHex(fileManifest);
     manifestInput = new Uint8Array(0);
-    const { uploadId } = await setup.api.beginUpload({
-      path,
-      // Declared assembled-size bound: plaintext + per-chunk header/tag
-      // overhead. The server rejects assemblies that would exceed it (or its
-      // own MAX_FILE_BYTES, whichever is smaller).
-      totalBytes: plaintext.byteLength + slices.length * 128,
-      chunkCount: slices.length,
-      fileManifest: toHex(fileManifest)
-    });
+    const existingRecord = this.recordFor(path);
+    let uploadId = null;
+    let accepted = /* @__PURE__ */ new Set();
+    if (((_a = existingRecord == null ? void 0 : existingRecord.pendingUpload) == null ? void 0 : _a.manifest) === manifestHex) {
+      try {
+        const status = await setup.api.uploadStatus(existingRecord.pendingUpload.uploadId);
+        if (status.chunkCount === slices.length) {
+          uploadId = existingRecord.pendingUpload.uploadId;
+          accepted = new Set(status.accepted);
+        }
+      } catch (e) {
+        uploadId = null;
+      }
+    }
+    if (!uploadId) {
+      const begun = await setup.api.beginUpload({
+        path,
+        // Declared assembled-size bound: plaintext + per-chunk header/tag
+        // overhead. The server rejects assemblies that would exceed it (or its
+        // own MAX_FILE_BYTES, whichever is smaller).
+        totalBytes: plaintext.byteLength + slices.length * 128,
+        chunkCount: slices.length,
+        fileManifest: manifestHex
+      });
+      uploadId = begun.uploadId;
+      if (existingRecord) {
+        existingRecord.pendingUpload = { uploadId, manifest: manifestHex };
+        this.putRecord(path, existingRecord);
+        this.markJournalDirty();
+        await this.flushJournal(true);
+      }
+    }
+    let completedChunks = accepted.size;
+    if (completedChunks > 0) {
+      this.emitProgress({ index: completedChunks, count: slices.length });
+    }
+    const pendingIndices = [];
     for (let i = 0; i < slices.length; i++) {
+      if (!accepted.has(i)) pendingIndices.push(i);
+    }
+    const activeUploadId = uploadId;
+    await this.runPool(pendingIndices, CHUNK_UPLOAD_CONCURRENCY, async (i) => {
       const [o, end] = slices[i];
       const chunkPlain = bytes.slice(o, end);
       const packet = await setup.crypto.encryptChunk(
@@ -1939,14 +1990,18 @@ var _SyncEngine = class _SyncEngine {
         i,
         fileManifest
       );
-      await this.putChunkWithRetry(setup, uploadId, i, packet);
-      this.emitProgress({ index: i + 1, count: slices.length });
-    }
-    const entry = await setup.api.commitUpload(uploadId, {
+      await this.putChunkWithRetry(setup, activeUploadId, i, packet);
+      completedChunks++;
+      this.emitProgress({ index: completedChunks, count: slices.length });
+    });
+    const entry = await setup.api.commitUpload(activeUploadId, {
       clientMtime,
       keyId: setup.keyIdHex,
       fileVersion: version
     });
+    if (existingRecord == null ? void 0 : existingRecord.pendingUpload) {
+      delete existingRecord.pendingUpload;
+    }
     return { entry, chunkHashes };
   }
   /** PUT one chunk with bounded retries (network errors) and status-based resume. */
@@ -4124,6 +4179,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
         if (interactive) {
           new import_obsidian4.Notice("E2EE Sync: unlock cancelled \u2014 enter password to sync.", 4e3);
         }
+        void this.checkPendingRemoteChangesWhileLocked();
         return;
       }
       this.sessionPassword = password;
@@ -4231,6 +4287,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     );
     if (this.settings.serverUrl && this.effectiveApiToken) {
       if (!this.effectivePassword && !this.settings.rememberEncryptionPassword) {
+        void this.checkPendingRemoteChangesWhileLocked();
         this.promptForSessionPassword();
         return;
       }
@@ -4249,6 +4306,19 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
    * the status bar is hidden on mobile) while the engine is mid-run. The
    * status class stays 'syncing'; the next updateStatus() call resets the text.
    */
+  async checkPendingRemoteChangesWhileLocked() {
+    var _a;
+    if (this.effectivePassword || !this.settings.serverUrl || !this.effectiveApiToken) return;
+    try {
+      const api = new SyncApi(this.settings.serverUrl, this.effectiveApiToken);
+      const { index } = await api.getIndex();
+      if (this.effectivePassword) return;
+      const pending = countPendingRemoteChanges((_a = index.files) != null ? _a : {}, this.journal, this.configJournal);
+      const msg = pending > 0 ? `locked \u2014 ${pending} remote update(s) waiting (click to unlock)` : "locked \u2014 up to date (click to unlock)";
+      this.updateStatus("idle", msg);
+    } catch (e) {
+    }
+  }
   showProgress(progress) {
     const text = formatProgress(progress);
     if (this.statusBarEl) this.statusBarEl.setText(`E2EE Sync: ${text}`);

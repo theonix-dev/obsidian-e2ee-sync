@@ -10,7 +10,8 @@
 
 import { Modal, Notice, Plugin, TFile, setIcon } from 'obsidian';
 import type { App } from 'obsidian';
-import { SyncEngine, canonicalPath } from './syncEngine';
+import { SyncApi } from './api';
+import { SyncEngine, canonicalPath, countPendingRemoteChanges } from './syncEngine';
 import type { ConflictInfo, ConflictResolution, SyncSummary } from './syncEngine';
 import { currentConnectionInfo, isAutoSyncAllowed } from './connection';
 import { E2eeSyncSettingTab } from './settings';
@@ -713,6 +714,7 @@ export default class E2eeSyncPlugin extends Plugin {
         if (interactive) {
           new Notice('E2EE Sync: unlock cancelled — enter password to sync.', 4000);
         }
+        void this.checkPendingRemoteChangesWhileLocked();
         return;
       }
       this.sessionPassword = password;
@@ -830,6 +832,7 @@ export default class E2eeSyncPlugin extends Plugin {
 
     if (this.settings.serverUrl && this.effectiveApiToken) {
       if (!this.effectivePassword && !this.settings.rememberEncryptionPassword) {
+        void this.checkPendingRemoteChangesWhileLocked();
         this.promptForSessionPassword();
         return;
       }
@@ -850,6 +853,22 @@ export default class E2eeSyncPlugin extends Plugin {
    * the status bar is hidden on mobile) while the engine is mid-run. The
    * status class stays 'syncing'; the next updateStatus() call resets the text.
    */
+  private async checkPendingRemoteChangesWhileLocked(): Promise<void> {
+    if (this.effectivePassword || !this.settings.serverUrl || !this.effectiveApiToken) return;
+    try {
+      const api = new SyncApi(this.settings.serverUrl, this.effectiveApiToken);
+      const { index } = await api.getIndex();
+      if (this.effectivePassword) return; // unlocked while request was in flight
+      const pending = countPendingRemoteChanges(index.files ?? {}, this.journal, this.configJournal);
+      const msg = pending > 0
+        ? `locked — ${pending} remote update(s) waiting (click to unlock)`
+        : 'locked — up to date (click to unlock)';
+      this.updateStatus('idle', msg);
+    } catch {
+      // Silent background probe while locked: ignore transient offline errors.
+    }
+  }
+
   private showProgress(progress: ProgressLike): void {
     const text = formatProgress(progress);
     if (this.statusBarEl) this.statusBarEl.setText(`E2EE Sync: ${text}`);

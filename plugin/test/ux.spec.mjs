@@ -180,6 +180,23 @@ async function run() {
   ok(diff.some((d) => d.kind === 'del' && d.text === 'old'), 'diff marks removed remote line');
   ok(diff.some((d) => d.kind === 'add' && d.text === 'new'), 'diff marks added local line');
 
+  const pendingCount = engineMod.countPendingRemoteChanges(
+    {
+      '.e2ee-verifier.abcd1234abcd1234': { mtime: 1, size: 10, hash: 'h0', deleted: false },
+      'notes/a.md': { mtime: 2, size: 20, hash: 'same', deleted: false },
+      'notes/b.md': { mtime: 3, size: 30, hash: 'changed', deleted: false },
+      'notes/c.md': { mtime: 4, size: 0, hash: '', deleted: true },
+      'notes/ignored.md': { mtime: 5, size: 10, hash: 'new', deleted: false },
+    },
+    {
+      'notes/a.md': { localMtime: 2, remoteHash: 'same', remoteMtime: 2, remoteVersion: 1 },
+      'notes/b.md': { localMtime: 2, remoteHash: 'old', remoteMtime: 2, remoteVersion: 1 },
+      'notes/c.md': { localMtime: 2, remoteHash: 'oldc', remoteMtime: 2, remoteVersion: 1 },
+      'notes/ignored.md': { localMtime: 2, remoteHash: 'oldi', remoteMtime: 2, remoteVersion: 1, ignored: true },
+    },
+  );
+  equal(pendingCount, 2, 'countPendingRemoteChanges counts changed + deleted non-ignored files only');
+
   finish('ux.spec');
 }
 
