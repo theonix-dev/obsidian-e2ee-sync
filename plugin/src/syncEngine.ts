@@ -269,6 +269,8 @@ export interface EngineContext {
    * Ask the user; resolve with the password to use, or null to abort.
    */
   promptPassword?(reason: 'changed' | 'wrong'): Promise<string | null>;
+  /** Called after promptPassword() yields a password that passes server verification. */
+  onPasswordRecovered?(password: string): Promise<void> | void;
   /**
    * Test seam: construct the REST client. Production callers omit it and the
    * engine builds SyncApi itself; specs inject a fake server transport.
@@ -2050,6 +2052,9 @@ export class SyncEngine {
     };
     const { index: freshIndex } = await setup.api.getIndex();
     await this.checkVerifier(freshSetup, freshIndex);
+    if (this.passwordOverride) {
+      await this.ctx.onPasswordRecovered?.(this.passwordOverride);
+    }
   }
 
   /** Ask the user for the current vault password (rotation on another device). */
@@ -2100,25 +2105,34 @@ export class SyncEngine {
     // 1. Our per-key verifier present and decrypting -> done.
     if ((await decrypts(ourPath)) === 'yes') return;
 
-    // 2. Classify the vault from the index.
+    // 2. Classify the vault from the index (ignoring deleted tombstones).
     const otherVerifiers: string[] = [];
+    const serverKeyIds = new Set<string>();
     let liveForeign = 0;
     for (const [p, f] of Object.entries(index.files)) {
-      if (!f) continue;
+      if (!f || f.deleted) continue;
       const canon = canonicalPath(p);
       if (isVerifierPath(canon)) {
-        if (canon !== ourPath) otherVerifiers.push(canon);
+        if (canon !== ourPath) {
+          otherVerifiers.push(canon);
+          if (f.keyId) serverKeyIds.add(f.keyId.slice(0, 8));
+        }
         continue;
       }
-      if (!f.deleted && f.keyId && f.keyId !== setup.keyIdHex) liveForeign++;
+      if (f.keyId && f.keyId !== setup.keyIdHex) {
+        liveForeign++;
+        serverKeyIds.add(f.keyId.slice(0, 8));
+      }
     }
 
     // 3. Verifiers for unknown keys / foreign-keyed files -> the password was
     //    rotated on another device (or is wrong). Recoverable via prompt.
     if (otherVerifiers.length > 0 || liveForeign > 0) {
+      const localHint = setup.keyIdHex.slice(0, 8);
+      const serverHint = serverKeyIds.size > 0 ? [...serverKeyIds].slice(0, 2).join(', ') : 'unknown';
       throw new CryptoError(
         'The E2EE password was changed on another device (or this password is wrong). ' +
-          'Enter the current password to continue syncing.',
+          `Enter the current password to continue syncing (local key ${localHint}, server ${serverHint}).`,
       );
     }
 

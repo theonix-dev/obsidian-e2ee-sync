@@ -269,13 +269,17 @@ var SyncApi = class {
     const response = await this.request("DELETE", this.buildUrl("/api/delete", { path }));
     return this.parseJson(response);
   }
-  /** Settings-tab helper: verifies auth + reachability, returns live file count. */
+  /** Settings-tab helper: verifies auth + reachability, returns live file count and server key IDs. */
   async testConnection() {
     const [meta, indexResult] = await Promise.all([this.getMeta(), this.getIndex()]);
-    const live = Object.entries(indexResult.index.files).filter(
-      ([p, f]) => f && !f.deleted && !p.startsWith(".e2ee-")
-    ).length;
-    return { fileCount: live, vaultId: meta.vaultId };
+    let live = 0;
+    const keyIds = /* @__PURE__ */ new Set();
+    for (const [p, f] of Object.entries(indexResult.index.files)) {
+      if (!f || f.deleted) continue;
+      if (f.keyId) keyIds.add(f.keyId);
+      if (!p.startsWith(".e2ee-")) live++;
+    }
+    return { fileCount: live, vaultId: meta.vaultId, serverKeyIds: [...keyIds] };
   }
 };
 
@@ -2621,6 +2625,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
    *    vault -> seed our verifier.
    */
   async ensurePasswordVerifier(setup, index) {
+    var _a, _b;
     try {
       await this.checkVerifier(setup, index);
       return;
@@ -2641,6 +2646,9 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
     };
     const { index: freshIndex } = await setup.api.getIndex();
     await this.checkVerifier(freshSetup, freshIndex);
+    if (this.passwordOverride) {
+      await ((_b = (_a = this.ctx).onPasswordRecovered) == null ? void 0 : _b.call(_a, this.passwordOverride));
+    }
   }
   /** Ask the user for the current vault password (rotation on another device). */
   async promptForNewPassword(reason) {
@@ -2683,19 +2691,28 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
     };
     if (await decrypts(ourPath) === "yes") return;
     const otherVerifiers = [];
+    const serverKeyIds = /* @__PURE__ */ new Set();
     let liveForeign = 0;
     for (const [p, f] of Object.entries(index.files)) {
-      if (!f) continue;
+      if (!f || f.deleted) continue;
       const canon = canonicalPath(p);
       if (isVerifierPath(canon)) {
-        if (canon !== ourPath) otherVerifiers.push(canon);
+        if (canon !== ourPath) {
+          otherVerifiers.push(canon);
+          if (f.keyId) serverKeyIds.add(f.keyId.slice(0, 8));
+        }
         continue;
       }
-      if (!f.deleted && f.keyId && f.keyId !== setup.keyIdHex) liveForeign++;
+      if (f.keyId && f.keyId !== setup.keyIdHex) {
+        liveForeign++;
+        serverKeyIds.add(f.keyId.slice(0, 8));
+      }
     }
     if (otherVerifiers.length > 0 || liveForeign > 0) {
+      const localHint = setup.keyIdHex.slice(0, 8);
+      const serverHint = serverKeyIds.size > 0 ? [...serverKeyIds].slice(0, 2).join(", ") : "unknown";
       throw new CryptoError(
-        "The E2EE password was changed on another device (or this password is wrong). Enter the current password to continue syncing."
+        `The E2EE password was changed on another device (or this password is wrong). Enter the current password to continue syncing (local key ${localHint}, server ${serverHint}).`
       );
     }
     const legacy = await decrypts(VERIFIER_LEGACY_PATH);
@@ -2831,7 +2848,6 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     this.isTestingConnection = false;
     this.testConnBtn = null;
     this.syncNowBtn = null;
-    this.unsubscribeStatus = null;
   }
   getSettingDefinitions() {
     return [
@@ -2856,19 +2872,23 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
           {
             name: "API token",
             desc: "Bearer token configured on the server (AUTH_TOKEN).",
-            control: {
-              type: "text",
-              key: "apiToken",
-              placeholder: "Paste API token"
+            render: (setting) => {
+              this.renderSecretInput(setting, {
+                key: "apiToken",
+                placeholder: "Paste API token",
+                value: this.plugin.settings.apiToken
+              });
             }
           },
           {
             name: "E2EE password",
             desc: "Derives the encryption key (PBKDF2, 210 000 iterations). Never sent to the server. All devices syncing this vault must use the same password \u2014 changing it starts a streamed key rotation (every file is re-encrypted and re-uploaded; other devices are prompted for the new password).",
-            control: {
-              type: "text",
-              key: "encryptionPassword",
-              placeholder: "Enter E2EE password"
+            render: (setting) => {
+              this.renderSecretInput(setting, {
+                key: "encryptionPassword",
+                placeholder: "Enter E2EE password",
+                value: this.plugin.effectivePassword
+              });
             }
           },
           {
@@ -2972,15 +2992,35 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
           {
             name: "Test connection",
             desc: "Checks reachability, the API token and key derivation (GET /api/index).",
-            action: () => {
-              void this.runConnectionTest();
+            render: (setting) => {
+              setting.addButton((btn) => {
+                btn.setButtonText("Test connection").onClick(() => {
+                  void this.runConnectionTest();
+                });
+                this.testConnBtn = btn.buttonEl;
+                this.refreshActionButtons();
+              });
+              return () => {
+                this.testConnBtn = null;
+              };
             }
           },
           {
             name: "Sync now",
             desc: "Run a full synchronization cycle immediately.",
-            action: () => {
-              this.plugin.requestManualSync();
+            render: (setting) => {
+              setting.addButton((btn) => {
+                btn.setButtonText("Sync now").onClick(() => {
+                  this.plugin.requestManualSync();
+                });
+                this.syncNowBtn = btn.buttonEl;
+                this.refreshActionButtons();
+              });
+              const unsub = this.plugin.onStatusChange(() => this.refreshActionButtons());
+              return () => {
+                unsub();
+                this.syncNowBtn = null;
+              };
             }
           },
           {
@@ -2991,37 +3031,29 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
       }
     ];
   }
-  display() {
-    var _a;
-    (_a = this.unsubscribeStatus) == null ? void 0 : _a.call(this);
-    this.unsubscribeStatus = null;
-    super.display();
-    const maskedPlaceholders = /* @__PURE__ */ new Set(["Paste API token", "Enter E2EE password"]);
-    this.containerEl.querySelectorAll("input").forEach((input) => {
-      if (maskedPlaceholders.has(input.placeholder)) {
-        input.type = "password";
-      }
+  renderSecretInput(setting, opts) {
+    let inputEl = null;
+    setting.addText((text) => {
+      inputEl = text.inputEl;
+      inputEl.type = "password";
+      inputEl.setAttribute("autocapitalize", "off");
+      inputEl.setAttribute("autocorrect", "off");
+      inputEl.setAttribute("autocomplete", "off");
+      inputEl.spellcheck = false;
+      text.setPlaceholder(opts.placeholder).setValue(opts.value);
+      inputEl.addEventListener("change", () => {
+        void this.setControlValue(opts.key, text.getValue());
+      });
     });
-    this.testConnBtn = null;
-    this.syncNowBtn = null;
-    this.containerEl.querySelectorAll(".setting-item").forEach((item) => {
-      var _a2, _b;
-      const name = (_b = (_a2 = item.querySelector(".setting-item-name")) == null ? void 0 : _a2.textContent) == null ? void 0 : _b.trim();
-      const btn = item.querySelector(".setting-item-control button");
-      if (!btn) return;
-      if (name === "Test connection") this.testConnBtn = btn;
-      else if (name === "Sync now") this.syncNowBtn = btn;
+    setting.addExtraButton((btn) => {
+      btn.setIcon("eye").setTooltip("Show value").onClick(() => {
+        if (!inputEl) return;
+        const hidden = inputEl.type === "password";
+        inputEl.type = hidden ? "text" : "password";
+        btn.setIcon(hidden ? "eye-off" : "eye");
+        btn.setTooltip(hidden ? "Hide value" : "Show value");
+      });
     });
-    this.unsubscribeStatus = this.plugin.onStatusChange(() => this.refreshActionButtons());
-    this.refreshActionButtons();
-  }
-  hide() {
-    var _a;
-    (_a = this.unsubscribeStatus) == null ? void 0 : _a.call(this);
-    this.unsubscribeStatus = null;
-    this.testConnBtn = null;
-    this.syncNowBtn = null;
-    super.hide();
   }
   refreshActionButtons() {
     const s = this.plugin.settings;
@@ -3149,11 +3181,30 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     try {
       const api = new SyncApi(s.serverUrl, apiToken);
       const result = await api.testConnection();
-      await deriveKey("probe", await saltFromVaultId(result.vaultId), 1e3);
+      const salt = await saltFromVaultId(result.vaultId);
+      await deriveKey("probe", salt, 1e3);
       const elapsedMs = Date.now() - startedAt;
-      notice.setMessage(
-        `E2EE Sync: server online (${elapsedMs} ms) \u2014 ${result.fileCount} file(s) on server (vault ${result.vaultId.slice(0, 8)}\u2026).`
-      );
+      const password = this.plugin.effectivePassword;
+      if (password) {
+        const km = await deriveKeyMaterial(password, salt);
+        const localKeyId = toHex(km.keyId);
+        if (result.serverKeyIds.length > 0 && !result.serverKeyIds.includes(localKeyId)) {
+          const serverHints = result.serverKeyIds.map((k) => k.slice(0, 8)).join(", ");
+          notice.setMessage(
+            `E2EE Sync: server online (${elapsedMs} ms), but E2EE password does NOT match this vault (local key ${localKeyId.slice(0, 8)}, server ${serverHints}).`
+          );
+          window.setTimeout(() => notice.hide(), 7e3);
+          return;
+        }
+        const pwNote = result.serverKeyIds.length > 0 ? ", E2EE password verified" : "";
+        notice.setMessage(
+          `E2EE Sync: server online (${elapsedMs} ms) \u2014 ${result.fileCount} file(s) on server${pwNote}.`
+        );
+      } else {
+        notice.setMessage(
+          `E2EE Sync: server online (${elapsedMs} ms) \u2014 ${result.fileCount} file(s) on server (vault ${result.vaultId.slice(0, 8)}\u2026).`
+        );
+      }
       window.setTimeout(() => notice.hide(), 4e3);
     } catch (error) {
       notice.setMessage(`E2EE Sync: connection test failed \u2014 ${errorMessage(error)}`);
@@ -3226,6 +3277,26 @@ function confirmDialog(app, title, body, confirmText) {
     }().open();
   });
 }
+function createPasswordField(parentEl, placeholder) {
+  const wrap = parentEl.createDiv({ cls: "e2ee-password-row" });
+  const input = wrap.createEl("input", { type: "password" });
+  input.placeholder = placeholder;
+  input.setAttribute("autocapitalize", "off");
+  input.setAttribute("autocorrect", "off");
+  input.setAttribute("autocomplete", "off");
+  input.spellcheck = false;
+  const toggle = wrap.createEl("button", {
+    text: "Show",
+    attr: { type: "button", "aria-label": "Show password" }
+  });
+  toggle.onclick = () => {
+    const hidden = input.type === "password";
+    input.type = hidden ? "text" : "password";
+    toggle.textContent = hidden ? "Hide" : "Show";
+    toggle.setAttribute("aria-label", hidden ? "Hide password" : "Show password");
+  };
+  return input;
+}
 var PasswordPromptModal = class extends import_obsidian4.Modal {
   constructor(app, onSubmit) {
     super(app);
@@ -3243,8 +3314,7 @@ var PasswordPromptModal = class extends import_obsidian4.Modal {
     this.contentEl.createEl("p", {
       text: "This device is configured to keep the E2EE password in memory only. Enter it to unlock sync for this session \u2014 it will not be written to disk."
     });
-    const input = this.contentEl.createEl("input", { type: "password" });
-    input.placeholder = "E2EE password";
+    const input = createPasswordField(this.contentEl, "E2EE password");
     const row = this.contentEl.createDiv({ cls: "modal-button-container" });
     const cancel = row.createEl("button", { text: "Not now" });
     const unlock = row.createEl("button", { text: "Unlock sync", cls: "mod-cta" });
@@ -3431,6 +3501,14 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
         "Delete as instructed"
       ),
       promptPassword: (reason) => this.promptForChangedPassword(reason),
+      onPasswordRecovered: async (password) => {
+        if (this.settings.rememberEncryptionPassword) {
+          this.settings.encryptionPassword = password;
+        } else {
+          this.sessionPassword = password;
+        }
+        await this.saveSettings();
+      },
       resolveConflict: (path) => new Promise((resolve) => {
         new ConflictModal(this.app, path, resolve).open();
       }),
@@ -3552,8 +3630,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
           this.contentEl.createEl("p", {
             text: "Enter the current E2EE password to unlock sync for this vault. Nothing is uploaded until the password is confirmed against the server verifier."
           });
-          const input = this.contentEl.createEl("input", { type: "password" });
-          input.placeholder = "Current E2EE password";
+          const input = createPasswordField(this.contentEl, "Current E2EE password");
           const row = this.contentEl.createDiv({ cls: "modal-button-container" });
           const cancel = row.createEl("button", { text: "Not now" });
           const unlock = row.createEl("button", { text: "Unlock sync", cls: "mod-cta" });

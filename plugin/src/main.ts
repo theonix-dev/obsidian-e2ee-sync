@@ -58,6 +58,29 @@ function confirmDialog(app: App, title: string, body: string, confirmText: strin
   });
 }
 
+/** Build a mobile-safe password input with Show/Hide toggle (no autocapitalize/autocorrect). */
+function createPasswordField(parentEl: HTMLElement, placeholder: string): HTMLInputElement {
+  const wrap = parentEl.createDiv({ cls: 'e2ee-password-row' });
+  const input = wrap.createEl('input', { type: 'password' });
+  input.placeholder = placeholder;
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('autocomplete', 'off');
+  input.spellcheck = false;
+
+  const toggle = wrap.createEl('button', {
+    text: 'Show',
+    attr: { type: 'button', 'aria-label': 'Show password' },
+  });
+  toggle.onclick = () => {
+    const hidden = input.type === 'password';
+    input.type = hidden ? 'text' : 'password';
+    toggle.textContent = hidden ? 'Hide' : 'Show';
+    toggle.setAttribute('aria-label', hidden ? 'Hide password' : 'Show password');
+  };
+  return input;
+}
+
 /** One-shot password prompt for session-only password mode. */
 class PasswordPromptModal extends Modal {
   private settled = false;
@@ -80,8 +103,7 @@ class PasswordPromptModal extends Modal {
         'This device is configured to keep the E2EE password in memory only. ' +
         'Enter it to unlock sync for this session — it will not be written to disk.',
     });
-    const input = this.contentEl.createEl('input', { type: 'password' });
-    input.placeholder = 'E2EE password';
+    const input = createPasswordField(this.contentEl, 'E2EE password');
     const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
     const cancel = row.createEl('button', { text: 'Not now' });
     const unlock = row.createEl('button', { text: 'Unlock sync', cls: 'mod-cta' });
@@ -302,6 +324,14 @@ export default class E2eeSyncPlugin extends Plugin {
           'Delete as instructed',
         ),
       promptPassword: (reason) => this.promptForChangedPassword(reason),
+      onPasswordRecovered: async (password) => {
+        if (this.settings.rememberEncryptionPassword) {
+          this.settings.encryptionPassword = password;
+        } else {
+          this.sessionPassword = password;
+        }
+        await this.saveSettings();
+      },
       resolveConflict: (path) =>
         new Promise<ConflictResolution | null>((resolve) => {
           new ConflictModal(this.app, path, resolve).open();
@@ -452,8 +482,7 @@ export default class E2eeSyncPlugin extends Plugin {
               'Enter the current E2EE password to unlock sync for this vault. ' +
               'Nothing is uploaded until the password is confirmed against the server verifier.',
           });
-          const input = this.contentEl.createEl('input', { type: 'password' });
-          input.placeholder = 'Current E2EE password';
+          const input = createPasswordField(this.contentEl, 'Current E2EE password');
           const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
           const cancel = row.createEl('button', { text: 'Not now' });
           const unlock = row.createEl('button', { text: 'Unlock sync', cls: 'mod-cta' });

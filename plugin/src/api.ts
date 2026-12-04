@@ -324,13 +324,16 @@ export class SyncApi {
     return this.parseJson<RemoteFileInfo>(response);
   }
 
-  /** Settings-tab helper: verifies auth + reachability, returns live file count. */
-  async testConnection(): Promise<{ fileCount: number; vaultId: string }> {
+  /** Settings-tab helper: verifies auth + reachability, returns live file count and server key IDs. */
+  async testConnection(): Promise<{ fileCount: number; vaultId: string; serverKeyIds: string[] }> {
     const [meta, indexResult] = await Promise.all([this.getMeta(), this.getIndex()]);
-    // Internal reserved entries (password verifiers) are not user files.
-    const live = Object.entries(indexResult.index.files).filter(
-      ([p, f]) => f && !f.deleted && !p.startsWith('.e2ee-'),
-    ).length;
-    return { fileCount: live, vaultId: meta.vaultId };
+    let live = 0;
+    const keyIds = new Set<string>();
+    for (const [p, f] of Object.entries(indexResult.index.files)) {
+      if (!f || f.deleted) continue;
+      if (f.keyId) keyIds.add(f.keyId);
+      if (!p.startsWith('.e2ee-')) live++;
+    }
+    return { fileCount: live, vaultId: meta.vaultId, serverKeyIds: [...keyIds] };
   }
 }

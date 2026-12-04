@@ -83,6 +83,81 @@ async function run() {
   equal(eng.isBusy, false, 'isBusy returns to false after sync finishes');
   equal(statuses[statuses.length - 1]?.status, 'synced', 'final status is synced');
 
+  // Deleted verifier tombstones must not block setup when vault has no live foreign verifiers.
+  const cryptoMod = await loadModule('src/crypto.ts');
+  const salt = await cryptoMod.saltFromVaultId('v1');
+  const mgr = new cryptoMod.CryptoManager('right-pw', salt);
+  const km = await mgr.keyMaterial(salt);
+  const rightKeyHex = cryptoMod.toHex(km.keyId);
+  const ourVerifierPath = `.e2ee-verifier.${rightKeyHex}`;
+  const ourVerifierPacket = await mgr.encrypt(
+    new TextEncoder().encode('e2ee-verifier-v1\u0000').buffer,
+    salt,
+    ourVerifierPath,
+    1,
+  );
+
+  let recoveredPw = null;
+  let uploadedVerifier = false;
+  const eng2 = new engineMod.SyncEngine({
+    app: {
+      vault: {
+        configDir: '.obsidian',
+        getFiles: () => [],
+        getAbstractFileByPath: () => null,
+        adapter: { exists: async () => false, list: async () => ({ files: [], folders: [] }) },
+      },
+    },
+    getSettings: () => ({
+      serverUrl: 'https://sync.example.com',
+      apiToken: 'tok',
+      encryptionPassword: 'wrong-initial-pw',
+      autoSyncMinutes: 5,
+      rememberEncryptionPassword: true,
+      enableMarkdownAutoMerge: false,
+      ignorePatterns: '',
+      configSync: {
+        enabled: false, appearance: true, app: true, hotkeys: true,
+        snippets: true, themes: true, pluginCode: true, pluginData: false, workspace: false,
+      },
+      wifiOnly: false,
+    }),
+    getJournal: () => ({}),
+    setJournalEntry: () => {},
+    persist: async () => {},
+    setStatus: () => {},
+    notify: () => {},
+    promptPassword: async () => 'right-pw',
+    onPasswordRecovered: (pw) => { recoveredPw = pw; },
+  });
+
+  eng2.ensureApi = () => ({
+    getMeta: async () => ({ vaultId: 'v1' }),
+    getIndex: async () => ({
+      index: {
+        files: {
+          '.e2ee-verifier-0000000000000000': { mtime: 1, size: 10, hash: 'h0', deleted: true, keyId: '0000000000000000' },
+          [ourVerifierPath]: { mtime: 2, size: ourVerifierPacket.byteLength, hash: 'h1', deleted: false, keyId: rightKeyHex },
+        },
+      },
+      etag: 'e2',
+      notModified: false,
+    }),
+    download: async (p) => {
+      if (p === ourVerifierPath) return ourVerifierPacket;
+      throw new engineMod.ApiError('Not found', 404);
+    },
+    upload: async () => {
+      uploadedVerifier = true;
+      return { mtime: 3, size: 1, hash: 'h2', deleted: false };
+    },
+  });
+
+  const s2 = await eng2.runFullSync(true);
+  ok(s2 !== null, 'recovered password completes sync');
+  equal(recoveredPw, 'right-pw', 'onPasswordRecovered receives the verified password');
+  equal(uploadedVerifier, false, 'existing per-key verifier used without re-seeding');
+
   finish('ux.spec');
 }
 

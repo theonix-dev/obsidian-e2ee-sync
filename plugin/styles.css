@@ -41,3 +41,14 @@
   opacity: 0.7;
   cursor: progress;
 }
+
+.e2ee-password-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.e2ee-password-row input {
+  flex: 1;
+}

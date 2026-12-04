@@ -8,9 +8,9 @@
  */
 
 import { Notice, PluginSettingTab } from 'obsidian';
-import type { App, SettingDefinitionItem } from 'obsidian';
+import type { App, Setting, SettingDefinitionItem } from 'obsidian';
 import { SyncApi } from './api';
-import { deriveKey, saltFromVaultId } from './crypto';
+import { deriveKey, deriveKeyMaterial, saltFromVaultId, toHex } from './crypto';
 import type E2eeSyncPlugin from './main';
 import { errorMessage, validateServerUrl } from './util';
 
@@ -23,7 +23,6 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
   private isTestingConnection = false;
   private testConnBtn: HTMLButtonElement | null = null;
   private syncNowBtn: HTMLButtonElement | null = null;
-  private unsubscribeStatus: (() => void) | null = null;
 
   constructor(app: App, private readonly plugin: E2eeSyncPlugin) {
     super(app, plugin);
@@ -49,10 +48,12 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
           {
             name: 'API token',
             desc: 'Bearer token configured on the server (AUTH_TOKEN).',
-            control: {
-              type: 'text',
-              key: 'apiToken',
-              placeholder: 'Paste API token',
+            render: (setting) => {
+              this.renderSecretInput(setting, {
+                key: 'apiToken',
+                placeholder: 'Paste API token',
+                value: this.plugin.settings.apiToken,
+              });
             },
           },
           {
@@ -61,10 +62,12 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
               'Derives the encryption key (PBKDF2, 210 000 iterations). Never sent to the server. All devices ' +
               'syncing this vault must use the same password — changing it starts a streamed key rotation ' +
               '(every file is re-encrypted and re-uploaded; other devices are prompted for the new password).',
-            control: {
-              type: 'text',
-              key: 'encryptionPassword',
-              placeholder: 'Enter E2EE password',
+            render: (setting) => {
+              this.renderSecretInput(setting, {
+                key: 'encryptionPassword',
+                placeholder: 'Enter E2EE password',
+                value: this.plugin.effectivePassword,
+              });
             },
           },
           {
@@ -192,15 +195,35 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
           {
             name: 'Test connection',
             desc: 'Checks reachability, the API token and key derivation (GET /api/index).',
-            action: () => {
-              void this.runConnectionTest();
+            render: (setting) => {
+              setting.addButton((btn) => {
+                btn.setButtonText('Test connection').onClick(() => {
+                  void this.runConnectionTest();
+                });
+                this.testConnBtn = btn.buttonEl;
+                this.refreshActionButtons();
+              });
+              return () => {
+                this.testConnBtn = null;
+              };
             },
           },
           {
             name: 'Sync now',
             desc: 'Run a full synchronization cycle immediately.',
-            action: () => {
-              this.plugin.requestManualSync();
+            render: (setting) => {
+              setting.addButton((btn) => {
+                btn.setButtonText('Sync now').onClick(() => {
+                  this.plugin.requestManualSync();
+                });
+                this.syncNowBtn = btn.buttonEl;
+                this.refreshActionButtons();
+              });
+              const unsub = this.plugin.onStatusChange(() => this.refreshActionButtons());
+              return () => {
+                unsub();
+                this.syncNowBtn = null;
+              };
             },
           },
           {
@@ -215,37 +238,35 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
     ];
   }
 
-  display(): void {
-    this.unsubscribeStatus?.();
-    this.unsubscribeStatus = null;
-    super.display();
-    const maskedPlaceholders = new Set(['Paste API token', 'Enter E2EE password']);
-    this.containerEl.querySelectorAll('input').forEach((input) => {
-      if (maskedPlaceholders.has(input.placeholder)) {
-        input.type = 'password';
-      }
+  private renderSecretInput(
+    setting: Setting,
+    opts: { key: string; placeholder: string; value: string },
+  ): void {
+    let inputEl: HTMLInputElement | null = null;
+    setting.addText((text) => {
+      inputEl = text.inputEl;
+      inputEl.type = 'password';
+      inputEl.setAttribute('autocapitalize', 'off');
+      inputEl.setAttribute('autocorrect', 'off');
+      inputEl.setAttribute('autocomplete', 'off');
+      inputEl.spellcheck = false;
+      text.setPlaceholder(opts.placeholder).setValue(opts.value);
+      inputEl.addEventListener('change', () => {
+        void this.setControlValue(opts.key, text.getValue());
+      });
     });
-
-    this.testConnBtn = null;
-    this.syncNowBtn = null;
-    this.containerEl.querySelectorAll('.setting-item').forEach((item) => {
-      const name = item.querySelector('.setting-item-name')?.textContent?.trim();
-      const btn = item.querySelector<HTMLButtonElement>('.setting-item-control button');
-      if (!btn) return;
-      if (name === 'Test connection') this.testConnBtn = btn;
-      else if (name === 'Sync now') this.syncNowBtn = btn;
+    setting.addExtraButton((btn) => {
+      btn
+        .setIcon('eye')
+        .setTooltip('Show value')
+        .onClick(() => {
+          if (!inputEl) return;
+          const hidden = inputEl.type === 'password';
+          inputEl.type = hidden ? 'text' : 'password';
+          btn.setIcon(hidden ? 'eye-off' : 'eye');
+          btn.setTooltip(hidden ? 'Hide value' : 'Show value');
+        });
     });
-
-    this.unsubscribeStatus = this.plugin.onStatusChange(() => this.refreshActionButtons());
-    this.refreshActionButtons();
-  }
-
-  hide(): void {
-    this.unsubscribeStatus?.();
-    this.unsubscribeStatus = null;
-    this.testConnBtn = null;
-    this.syncNowBtn = null;
-    super.hide();
   }
 
   private refreshActionButtons(): void {
@@ -390,14 +411,34 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
     try {
       const api = new SyncApi(s.serverUrl, apiToken);
       const result = await api.testConnection();
+      const salt = await saltFromVaultId(result.vaultId);
 
       // Sanity-check that Web Crypto + PBKDF2 work on this device.
-      await deriveKey('probe', await saltFromVaultId(result.vaultId), 1000);
+      await deriveKey('probe', salt, 1000);
 
       const elapsedMs = Date.now() - startedAt;
-      notice.setMessage(
-        `E2EE Sync: server online (${elapsedMs} ms) — ${result.fileCount} file(s) on server (vault ${result.vaultId.slice(0, 8)}…).`,
-      );
+      const password = this.plugin.effectivePassword;
+      if (password) {
+        const km = await deriveKeyMaterial(password, salt);
+        const localKeyId = toHex(km.keyId);
+        if (result.serverKeyIds.length > 0 && !result.serverKeyIds.includes(localKeyId)) {
+          const serverHints = result.serverKeyIds.map((k) => k.slice(0, 8)).join(', ');
+          notice.setMessage(
+            `E2EE Sync: server online (${elapsedMs} ms), but E2EE password does NOT match this vault ` +
+              `(local key ${localKeyId.slice(0, 8)}, server ${serverHints}).`,
+          );
+          window.setTimeout(() => notice.hide(), 7000);
+          return;
+        }
+        const pwNote = result.serverKeyIds.length > 0 ? ', E2EE password verified' : '';
+        notice.setMessage(
+          `E2EE Sync: server online (${elapsedMs} ms) — ${result.fileCount} file(s) on server${pwNote}.`,
+        );
+      } else {
+        notice.setMessage(
+          `E2EE Sync: server online (${elapsedMs} ms) — ${result.fileCount} file(s) on server (vault ${result.vaultId.slice(0, 8)}…).`,
+        );
+      }
       window.setTimeout(() => notice.hide(), 4000);
     } catch (error) {
       notice.setMessage(`E2EE Sync: connection test failed — ${errorMessage(error)}`);
