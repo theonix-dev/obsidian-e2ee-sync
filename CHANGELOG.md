@@ -4,14 +4,19 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] — 2026-12-05
 
 ### Added
 
-- **BK-2 · Deletion log & cursor-based incremental sync.** `server/server.js` assigns a monotonic `seq` cursor to every index mutation/tombstone and serves `GET /api/changes?since=<cursor>` (with `reset: true` when `since` predates pruned tombstones); `SyncEngine` uses cursor delta polling with automatic fallback to `/api/index`.
+- **BK-2 · Deletion log & cursor-based incremental sync (with persistent cold-start cache).** `server/server.js` assigns a monotonic `seq` cursor to every index mutation/tombstone and serves `GET /api/changes?since=<cursor>` (with `reset: true` when `since` predates pruned tombstones); `SyncEngine` persists `syncCursor` and `cachedRemoteFiles` across restarts with automatic fallback to `/api/index`.
 - **BK-4 · First-run onboarding wizard.** Added a 3-step `OnboardingWizardModal` (server connection / setup code + live test, E2EE password + server key verification, and initial Sync/Restore choice), triggered automatically on unconfigured installs and via Settings / `Open setup wizard`.
 - **BK-5 · Checksums & minisign release signing.** `.github/workflows/release.yml` generates `SHA256SUMS` and signs release artifacts (`*.minisig`) when `MINISIGN_SECRET_KEY` is configured.
-- **BK-6 · Server-side chunk reuse (true delta uploads).** Added packet format `v4` (`encryptChunkV4` + `encryptManifestV4` preserving rollback and anti-splicing AAD guarantees), server `chunkmaps/` tracking, and `reuse` support in `POST /api/upload/begin` so unchanged CDC chunks are copied server-side without re-uploading.
+- **BK-6 · Server-side chunk reuse & delta downloads.** Added packet format `v4` (`encryptChunkV4` + `encryptManifestV4` preserving rollback and anti-splicing AAD guarantees), server `chunkmaps/` tracking, `reuse` support in `POST /api/upload/begin`, and `GET /api/chunk-map` + HTTP `Range` (`206 Partial Content`) delta pulls so unchanged CDC chunks are neither re-uploaded nor re-downloaded.
+- **ESLint + `eslint-plugin-obsidianmd` in CI.** Added `npm run lint` (`plugin/eslint.config.mjs`) to `.github/workflows/ci.yml` and resolved all community-review lint rules (`FileManager.trashFile()`, `no-misused-promises`, `prefer-create-el`, etc.).
+
+### Changed
+
+- **Planner decomposition.** Extracted the pure sync planner, path canonicalization, allowlists, and rollback policy into `plugin/src/planner.ts` (re-exported from `syncEngine.ts`).
 
 ## [0.3.10] — 2026-12-05
 
