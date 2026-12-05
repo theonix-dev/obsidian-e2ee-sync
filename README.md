@@ -447,6 +447,15 @@ containing `main.js`, `manifest.json` and `styles.css`. The tag must equal the
 git tag 0.1.0 && git push origin main 0.1.0
 ```
 
+Each release includes `SHA256SUMS`, GitHub build provenance attestations, and
+(when `MINISIGN_SECRET_KEY` and optional `MINISIGN_PASSWORD` repository secrets
+are configured) `*.minisig` detached signatures:
+
+```bash
+sha256sum -c SHA256SUMS
+minisign -Vm main.js -P <PUBLIC_KEY>
+```
+
 Submission to the directory is performed through the web portal
 [community.obsidian.md](https://community.obsidian.md): sign in with an
 Obsidian account, link the GitHub account that owns the plugin repository,

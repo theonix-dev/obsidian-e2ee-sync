@@ -26,10 +26,27 @@ jobs:
           npm install --no-fund --no-audit
           npm run build
 
-      - name: Stage release artifacts
+      - name: Stage release artifacts & checksums
         run: |
           mkdir -p dist
           cp plugin/main.js plugin/manifest.json plugin/styles.css dist/
+          (cd dist && sha256sum main.js manifest.json styles.css > SHA256SUMS)
+
+      - name: Sign release artifacts with minisign
+        if: ${{ env.MINISIGN_KEY_PRESENT == 'true' }}
+        env:
+          MINISIGN_KEY_PRESENT: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > /tmp/minisign.key
+          chmod 600 /tmp/minisign.key
+          for f in dist/main.js dist/manifest.json dist/styles.css dist/SHA256SUMS; do
+            printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s /tmp/minisign.key -m "$f"
+          done
+          rm -f /tmp/minisign.key
 
       - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@v2
@@ -38,13 +55,14 @@ jobs:
             dist/main.js
             dist/manifest.json
             dist/styles.css
+            dist/SHA256SUMS
 
       - name: Create GitHub release
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
-          artifacts: "dist/main.js,dist/manifest.json,dist/styles.css"
+          artifacts: "dist/*"
           allowUpdates: true
           draft: false
           prerelease: false
