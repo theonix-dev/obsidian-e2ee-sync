@@ -34,6 +34,9 @@ export function normalizePath(p) {
 export function requestUrl() {
   throw new Error('requestUrl must not be called from pure specs');
 }
+export class Modal {}
+export class Notice {}
+export class Setting {}
 `;
 
 export async function loadModule(relPath, { stub = true } = {}) {

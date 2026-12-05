@@ -16,6 +16,7 @@ import { SyncEngine, canonicalPath, countPendingRemoteChanges } from './syncEngi
 import type { ConflictInfo, ConflictResolution, SyncSummary } from './syncEngine';
 import { currentConnectionInfo, isAutoSyncAllowed } from './connection';
 import { E2eeSyncSettingTab } from './settings';
+import { OnboardingWizardModal, shouldShowFirstRunWizard } from './onboarding';
 import { DEFAULT_CONFIG_SYNC, DEFAULT_SETTINGS } from './types';
 import type { PluginData, PluginSettings, SyncRecord, SyncStatus } from './types';
 import type { ProgressLike } from './util';
@@ -542,6 +543,12 @@ export default class E2eeSyncPlugin extends Plugin {
       callback: () => this.openConflictCopiesManager(),
     });
 
+    this.addCommand({
+      id: 'open-setup-wizard',
+      name: 'Open setup wizard',
+      callback: () => this.openOnboardingWizard(),
+    });
+
     this.registerEvent(
       this.app.workspace.on('file-menu', (menu, abstractFile) => {
         if (!(abstractFile instanceof TFile) && !(abstractFile instanceof TFolder)) return;
@@ -1007,6 +1014,46 @@ export default class E2eeSyncPlugin extends Plugin {
     return allowed;
   }
 
+  openOnboardingWizard(): void {
+    new OnboardingWizardModal(
+      this.app,
+      {
+        serverUrl: this.settings.serverUrl,
+        apiToken: this.effectiveApiToken,
+        encryptionPassword: this.effectivePassword,
+        rememberEncryptionPassword: this.settings.rememberEncryptionPassword,
+      },
+      async (result) => {
+        this.settings.serverUrl = result.serverUrl;
+        this.settings.apiToken = result.apiToken;
+        this.settings.rememberEncryptionPassword = result.rememberEncryptionPassword;
+        if (result.rememberEncryptionPassword) {
+          this.settings.encryptionPassword = result.encryptionPassword;
+          this.sessionPassword = '';
+        } else {
+          this.settings.encryptionPassword = '';
+          this.sessionPassword = result.encryptionPassword;
+        }
+        this.settings.onboardingCompleted = true;
+        await this.saveSettings();
+        this.setAutoSync(this.settings.autoSyncMinutes);
+
+        if (result.action === 'sync') {
+          this.requestManualSync();
+        } else if (result.action === 'restore') {
+          await this.runRestoreFromServer();
+        } else {
+          new Notice('E2EE Sync: setup saved.', 3500);
+        }
+      },
+      async () => {
+        this.settings.onboardingCompleted = true;
+        await this.saveSettings();
+        new Notice('E2EE Sync: you can open the setup wizard anytime from Settings or the Command Palette.', 4000);
+      },
+    ).open();
+  }
+
   private isConfigured(): boolean {
     const s = this.settings;
     return Boolean(s.serverUrl && this.effectiveApiToken && this.effectivePassword);
@@ -1034,6 +1081,14 @@ export default class E2eeSyncPlugin extends Plugin {
         if (file instanceof TFile) this.engine.onLocalRenamed(oldPath, file.path);
       }),
     );
+
+    if (shouldShowFirstRunWizard(this.settings)) {
+      const timer = window.setTimeout(() => {
+        this.oneShotTimers.delete(timer);
+        this.openOnboardingWizard();
+      }, 800);
+      this.oneShotTimers.add(timer);
+    }
 
     if (this.settings.serverUrl && this.effectiveApiToken) {
       if (!this.effectivePassword && !this.settings.rememberEncryptionPassword) {

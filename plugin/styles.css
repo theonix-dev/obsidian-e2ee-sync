@@ -126,3 +126,24 @@
   width: 100%;
   margin-bottom: 12px;
 }
+
+/* Onboarding wizard */
+
+.e2ee-wizard-status-ok {
+  color: var(--text-success, #4caf50);
+  margin: 6px 0 12px;
+}
+
+.e2ee-wizard-status-err {
+  color: var(--text-error, #e53935);
+  margin: 6px 0 12px;
+}
+
+.e2ee-wizard-summary {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: var(--background-secondary);
+  font-size: var(--font-ui-smaller);
+}

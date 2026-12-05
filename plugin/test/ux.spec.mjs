@@ -212,6 +212,30 @@ async function run() {
   equal(copies[0].originalPath, 'notes/a.md', 'restores original path for nested md copy');
   equal(copies[1].originalPath, 'img.png', 'restores original path for numbered png copy');
 
+  const onboardingMod = await loadModule('src/onboarding.ts');
+  equal(
+    onboardingMod.shouldShowFirstRunWizard({ onboardingCompleted: false, serverUrl: '', apiToken: '' }),
+    true,
+    'shouldShowFirstRunWizard true on fresh install',
+  );
+  equal(
+    onboardingMod.shouldShowFirstRunWizard({ onboardingCompleted: true, serverUrl: '', apiToken: '' }),
+    false,
+    'shouldShowFirstRunWizard false once dismissed',
+  );
+  equal(
+    onboardingMod.shouldShowFirstRunWizard({ onboardingCompleted: false, serverUrl: 'https://x.com', apiToken: 'tok' }),
+    false,
+    'shouldShowFirstRunWizard false when already configured',
+  );
+  ok(onboardingMod.validateWizardStep1('', 'tok') !== null, 'step1 rejects empty URL');
+  ok(onboardingMod.validateWizardStep1('ftp://bad', 'tok') !== null, 'step1 rejects non-http URL');
+  ok(onboardingMod.validateWizardStep1('https://sync.example.com', '') !== null, 'step1 rejects empty token');
+  equal(onboardingMod.validateWizardStep1('https://sync.example.com', 'tok'), null, 'step1 accepts valid inputs');
+  ok(onboardingMod.validateWizardStep2('', '') !== null, 'step2 rejects empty password');
+  ok(onboardingMod.validateWizardStep2('secret1', 'secret2') !== null, 'step2 rejects mismatched passwords');
+  equal(onboardingMod.validateWizardStep2('secret1', 'secret1'), null, 'step2 accepts matching passwords');
+
   finish('ux.spec');
 }
 

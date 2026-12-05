@@ -143,6 +143,8 @@ export interface PluginSettings {
    * connection type (Android WebView); iOS does not and is never blocked.
    */
   wifiOnly: boolean;
+  /** BK-4: true once the user completes or dismisses the first-run setup wizard. */
+  onboardingCompleted: boolean;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -155,6 +157,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   ignorePatterns: '',
   configSync: DEFAULT_CONFIG_SYNC,
   wifiOnly: false,
+  onboardingCompleted: false,
 };
 
 /** Shape of the plugin's persisted data.json. */

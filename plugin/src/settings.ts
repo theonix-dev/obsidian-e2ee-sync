@@ -350,6 +350,11 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
                       new ImportSetupModal(this.app, (raw) => this.importSetupCode(raw)).open();
                     });
                   });
+                  setting.addButton((btn) => {
+                    btn.setButtonText('Setup wizard').onClick(() => {
+                      this.plugin.openOnboardingWizard();
+                    });
+                  });
                 },
               },
               {
