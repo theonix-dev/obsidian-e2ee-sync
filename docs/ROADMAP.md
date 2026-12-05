@@ -25,10 +25,13 @@ Standing principles every solution must respect:
 
 # Section A — Problems in the current code (fix now, in this order)
 
-> **Status (2026-11-08): Sections A and B are complete.** Section A
-> (PROB-1…10) shipped in 0.3.0; Section B (IMP-1…8) is implemented and
-> verified on `beta` (see the per-item status lines below). Release
-> management follows the standing rules — tags only on `main`.
+> **Status (2026-12-05): Sections A and B are complete and shipped on `main`.**
+> Section A (PROB-1…10) shipped in `0.3.0`; Section B (IMP-1…8) shipped in
+> `0.3.5`. Subsequent releases `0.3.6`–`0.3.10` added UX/settings polish,
+> resumable parallel chunked uploads, server version history, multi-vault
+> `VAULT_TOKENS` isolation, conflict diff preview, and setup/QR onboarding
+> (see [CHANGELOG.md](../CHANGELOG.md)). Release management follows the
+> standing rules — tags only on `main`.
 
 ## PROB-1 · Changing the password permanently bricks sync — **P0 · L**
 
@@ -322,7 +325,7 @@ exactly that path; repair restores parity.
 
 ## IMP-1 · Three-way merge for Markdown — **M**
 
-**Status:** ✅ DONE on `beta` — `plugin/src/merge.ts` (dependency-free diff3:
+**Status:** ✅ DONE (shipped in 0.3.5) — `plugin/src/merge.ts` (dependency-free diff3:
 Myers O(ND) with a D cap of 2048 and a 512 KiB plaintext cap, per-side edit
 hunks, conservative region grouping) wired into `doConflict` behind the
 opt-in `enableMarkdownAutoMerge` toggle (default off, plaintext-at-rest
@@ -352,7 +355,7 @@ regions → clean merge; same-line edits → conflict; mixed line endings.
 
 ## IMP-2 · Interactive conflict resolution — **S**
 
-**Status:** ✅ DONE on `beta` — `resolveConflict` engine hook +
+**Status:** ✅ DONE (shipped in 0.3.5; diff preview in 0.3.9) — `resolveConflict` engine hook +
 `ConflictModal` (*Keep mine / Keep remote / Keep both / Skip*, Esc = keep
 both). 'mine' pushes local over the remote original (ver = max+1), 'remote'
 pulls over the local file, 'skip' defers to the next cycle
@@ -370,7 +373,7 @@ skip the modal and batch keep-both to avoid UI storms.
 
 ## IMP-3 · Progress UI — **S**
 
-**Status:** ✅ DONE on `beta` — `setProgress` engine hook (per-op start +
+**Status:** ✅ DONE (shipped in 0.3.5) — `setProgress` engine hook (per-op start +
 completion with done/total/phase/path, per-chunk for large uploads);
 `formatProgress` (pure, speced) renders `12/87 — uploading notes/x.md (33%)`
 into the status bar and the ribbon label (mobile mirror). Verified:
@@ -386,7 +389,7 @@ states only.
 
 ## IMP-4 · "Restore from server" command — **S**
 
-**Status:** ✅ DONE on `beta` — `engine.restoreFromServer(confirm)` wipes the
+**Status:** ✅ DONE (shipped in 0.3.5) — `engine.restoreFromServer(confirm)` wipes the
 journal (both namespaces), plans pulls for every live entry against an empty
 local snapshot (deletes unrepresentable by construction), re-baselines
 version history intentionally, and keeps the write-time case-collision guard.
@@ -403,7 +406,7 @@ inapplicable by construction).
 
 ## IMP-5 · User ignore patterns — **S**
 
-**Status:** ✅ DONE on `beta` — `plugin/src/ignore.ts` (tiny gitignore-flavoured
+**Status:** ✅ DONE (shipped in 0.3.5; context menu in 0.3.10) — `plugin/src/ignore.ts` (tiny gitignore-flavoured
 glob matcher: `**`/`*`/`?`, anchoring by slash, segment-anywhere matching for
 unanchored patterns, trailing-`/` directories, `#` comments, no negation)
 plugs into `isSyncablePath`/`planSync` via an optional matcher argument.
@@ -423,7 +426,7 @@ left untouched and marked "ignored" in the journal view.
 
 ## IMP-6 · Hidden-file / configuration sync (opt-in) — **M**
 
-**Status:** ✅ DONE on `beta` — server namespace `config/<rest>` (no server
+**Status:** ✅ DONE (shipped in 0.3.5) — server namespace `config/<rest>` (no server
 change; the AAD binds the server path), separate journal section
 (`PluginData.configJournal`), per-group allowlist (`ConfigSyncSettings`):
 appearance/app/hotkeys/snippets/themes/pluginCode on by default,
@@ -449,7 +452,7 @@ counters and the mass-deletion guard apply unchanged.
 
 ## IMP-7 · Content-defined chunking (delta sync) — **L · depends on PROB-3**
 
-**Status:** ✅ DONE on `beta` with a scope deviation — `plugin/src/cdc.ts`
+**Status:** ✅ DONE (shipped in 0.3.5; parallel pool & cross-cycle resume in 0.3.9) with a scope deviation — `plugin/src/cdc.ts`
 (32-bit gear rolling hash, 32-byte window, min 16 KiB / avg 64 KiB / max
 1 MiB, fixed-seed table → deterministic across devices) replaces the fixed
 8 MiB cut for large uploads; `baseChunkHashes` (plaintext chunk hashes,
@@ -477,7 +480,7 @@ staging already accepts arbitrary chunk layouts.
 
 ## IMP-8 · Mobile connection hygiene (research) — **M**
 
-**Status:** ✅ DONE on `beta` — research verdict implemented in
+**Status:** ✅ DONE (shipped in 0.3.5) — research verdict implemented in
 `plugin/src/connection.ts`: navigator.connection exists in the Android System
 WebView (Chromium) but historically misreported values there (crbug 520088)
 and still reports `type: 'unknown'` in some builds; iOS's WKWebView does not
@@ -502,10 +505,10 @@ heuristic that lies.
 
 | ID | Item | Why parked |
 |---|---|---|
-| BK-1 | Multiple vaults per server | `vaultId` is per-`DATA_DIR`; clean fix = path segment + token→vault map. Demand unproven. |
+| BK-1 | Multiple vaults per server | ✅ **DONE in 0.3.9** — `VAULT_TOKENS` in `server/server.js` isolates per-token vault directories/indexes. |
 | BK-2 | Deletion log + sync cursors | Tombstone TTL semantics are safe at current scale; relevant at 100k+ files. |
-| BK-3 | Formal unit tests for `crypto.ts` (vitest, Node WebCrypto) | Partially covered by the smoke harness; formalise alongside PROB-1. |
-| BK-4 | First-run onboarding wizard | Settings tab suffices while the audience is technical. |
+| BK-3 | Formal unit tests for `crypto.ts` (vitest, Node WebCrypto) | ✅ **DONE in 0.3.0** — covered by `plugin/test/crypto.spec.mjs` (Node WebCrypto runner instead of vitest). |
+| BK-4 | First-run onboarding wizard | Partially addressed in `0.3.9`–`0.3.10` (`Copy setup` / `Import setup` + `SetupQrModal`); full step-by-step wizard still parked. |
 | BK-5 | minisign signatures beyond GitHub attestations | Attestations already generated; marginal gain. |
 | BK-6 | Server-side chunk reuse for true delta uploads | IMP-7 ships the CDC boundaries and the journal baseline; re-uploading only changed chunks needs a staging protocol that references the previous blob (server change + AAD design that keeps rollback detection). |
 
