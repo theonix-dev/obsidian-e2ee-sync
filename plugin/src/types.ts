@@ -21,6 +21,16 @@ export interface RemoteFileInfo {
 /** Response of `GET /api/index`. */
 export interface RemoteIndex {
   files: Record<string, RemoteFileInfo>;
+  /** BK-2: monotonic server mutation cursor at the time of this snapshot. */
+  cursor?: number;
+}
+
+/** Response of `GET /api/changes?since=<cursor>` (BK-2). */
+export interface RemoteChanges {
+  cursor: number;
+  reset: boolean;
+  changes?: Record<string, RemoteFileInfo>;
+  files?: Record<string, RemoteFileInfo>;
 }
 
 /** Response of `GET /api/meta`. */

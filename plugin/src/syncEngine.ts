@@ -508,6 +508,10 @@ export class SyncEngine {
   private passwordOverride: string | null = null;
   /** ETag of the last fully processed index (PROB-6 idle-cycle shortcut). */
   private lastIndexEtag = '';
+  /** BK-2: last monotonic server cursor + cached remote index for delta polling. */
+  private lastSyncCursor: number | null = null;
+  private cachedRemoteFiles: Record<string, RemoteFileInfo> | null = null;
+  private changesSupported = true;
   /** True while a password rotation is streaming re-encryption (PROB-1). */
   private rotating = false;
   /** True while the current run was started explicitly by the user (IMP-2). */
@@ -770,22 +774,64 @@ export class SyncEngine {
       this.ctx.setStatus('syncing');
       const api = this.ensureApi(settings);
 
-      // PROB-6: the index request comes first, conditionally. A 304 means
-      // nothing changed anywhere since the last processed cycle — the whole
-      // sync ends here at the cost of one cheap request.
-      const indexResult = await api.getIndex(this.lastIndexEtag || undefined);
-      if (indexResult.notModified) {
-        this.ctx.setStatus('synced');
-        return {
-          pushed: 0, pulled: 0, conflicts: 0, merged: 0, skipped: 0,
-          deletedLocal: 0, deletedRemote: 0, failures: [],
-        };
+      // BK-2 + PROB-6: use cursor-based delta polling when we already hold a
+      // baseline snapshot; otherwise fetch /api/index conditionally via ETag.
+      let remoteIndex: RemoteIndex;
+      let nextEtag = this.lastIndexEtag;
+      if (
+        this.changesSupported &&
+        this.lastSyncCursor !== null &&
+        this.cachedRemoteFiles !== null &&
+        typeof (api as { getChanges?: unknown }).getChanges === 'function'
+      ) {
+        try {
+          const delta = await api.getChanges(this.lastSyncCursor);
+          if (delta.reset) {
+            this.cachedRemoteFiles = { ...(delta.files ?? {}) };
+          } else if (delta.changes) {
+            Object.assign(this.cachedRemoteFiles, delta.changes);
+          }
+          this.lastSyncCursor = delta.cursor;
+          remoteIndex = { files: this.cachedRemoteFiles, cursor: delta.cursor };
+          nextEtag = '';
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            this.changesSupported = false;
+            const indexResult = await api.getIndex(this.lastIndexEtag || undefined);
+            if (indexResult.notModified) {
+              this.ctx.setStatus('synced');
+              return {
+                pushed: 0, pulled: 0, conflicts: 0, merged: 0, skipped: 0,
+                deletedLocal: 0, deletedRemote: 0, failures: [],
+              };
+            }
+            remoteIndex = indexResult.index;
+            nextEtag = indexResult.etag;
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        const indexResult = await api.getIndex(this.lastIndexEtag || undefined);
+        if (indexResult.notModified) {
+          this.ctx.setStatus('synced');
+          return {
+            pushed: 0, pulled: 0, conflicts: 0, merged: 0, skipped: 0,
+            deletedLocal: 0, deletedRemote: 0, failures: [],
+          };
+        }
+        remoteIndex = indexResult.index;
+        nextEtag = indexResult.etag;
+        if (typeof remoteIndex.cursor === 'number') {
+          this.lastSyncCursor = remoteIndex.cursor;
+          this.cachedRemoteFiles = { ...(remoteIndex.files ?? {}) };
+        }
       }
 
-      const setup = await this.ensureSetup(api, password, indexResult.index);
-      this.lastIndexEtag = indexResult.etag;
+      const setup = await this.ensureSetup(api, password, remoteIndex);
+      this.lastIndexEtag = nextEtag;
 
-      const remoteAll = this.canonicalizeRemote(indexResult.index.files ?? {});
+      const remoteAll = this.canonicalizeRemote(remoteIndex.files ?? {});
       // IMP-6: config/* entries belong to the hidden-configuration namespace
       // and never take part in the vault plan — otherwise they would surface
       // as junk files in a root "config" folder on every device.
@@ -1770,6 +1816,8 @@ export class SyncEngine {
         for (const path of Object.keys(cfgJournal)) this.ctx.setConfigJournalEntry?.(path, null);
       }
       this.lastIndexEtag = '';
+      this.lastSyncCursor = null;
+      this.cachedRemoteFiles = null;
 
       const remoteAll = this.canonicalizeRemote(index.files ?? {});
       const remote = new Map<string, RemoteEntry>();
@@ -2075,6 +2123,8 @@ export class SyncEngine {
       this.passwordOverride = newPassword;
       this.invalidateCrypto();
       this.lastIndexEtag = ''; // force a full cycle next run
+      this.lastSyncCursor = null;
+      this.cachedRemoteFiles = null;
       await this.flushJournal(true);
     } finally {
       this.rotating = false;

@@ -14,7 +14,7 @@
 
 import { requestUrl } from 'obsidian';
 import type { RequestUrlParam, RequestUrlResponse } from 'obsidian';
-import type { RemoteFileInfo, RemoteIndex, ServerMeta } from './types';
+import type { RemoteChanges, RemoteFileInfo, RemoteIndex, ServerMeta } from './types';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_ERROR_BODY_CHARS = 200;
@@ -220,6 +220,23 @@ export class SyncApi {
     }
     const newEtag = this.responseHeader(response, 'etag') ?? '';
     return { index, etag: newEtag, notModified: false };
+  }
+
+  /**
+   * BK-2: incremental index delta since `since`. Returns only entries mutated
+   * after `since` (including tombstones), or `reset: true` with the full
+   * `files` map when the cursor predates pruned tombstones.
+   */
+  async getChanges(since: number): Promise<RemoteChanges> {
+    const response = await this.request(
+      'GET',
+      this.buildUrl('/api/changes', { since: String(since) }),
+    );
+    const data = this.parseJson<RemoteChanges>(response);
+    if (!data || typeof data !== 'object' || typeof data.cursor !== 'number') {
+      throw new ApiError('Server changes response is missing "cursor".', 0);
+    }
+    return data;
   }
 
   /** Case-insensitive header lookup on a requestUrl response. */

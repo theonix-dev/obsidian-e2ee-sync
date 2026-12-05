@@ -1188,6 +1188,30 @@ async function run() {
         ok(restoreRes.ok, 'POST /api/restore-version succeeds');
         const dl = Buffer.from(await (await mvApi(tokWork, 'GET', '/api/download?path=doc.md')).arrayBuffer());
         ok(dl.equals(b2), 'restored file bytes match archived snapshot v2');
+
+        console.log('\n[16] deletion log + sync cursors (BK-2)');
+        const fullSnap = await (await mvApi(tokWork, 'GET', '/api/index')).json();
+        ok(typeof fullSnap.cursor === 'number' && fullSnap.cursor >= 4, 'index reports monotonic cursor');
+        const c0 = fullSnap.cursor;
+
+        const idleDelta = await (await mvApi(tokWork, 'GET', `/api/changes?since=${c0}`)).json();
+        ok(idleDelta.reset === false && idleDelta.cursor === c0, 'idle /api/changes keeps cursor');
+        ok(Object.keys(idleDelta.changes).length === 0, 'idle /api/changes returns empty map');
+
+        const b4 = Buffer.from('cipher-new');
+        await mvApi(tokWork, 'POST', '/api/upload', {
+          body: b4,
+          headers: { 'X-File-Path': 'new.md', 'X-Cipher-Hash': sha256Hex(b4) },
+        });
+        await mvApi(tokWork, 'DELETE', '/api/delete?path=doc.md');
+
+        const delta = await (await mvApi(tokWork, 'GET', `/api/changes?since=${c0}`)).json();
+        ok(delta.reset === false && delta.cursor === c0 + 2, 'cursor advances by 2 across upload + delete');
+        ok(delta.changes['new.md'] && delta.changes['new.md'].deleted === false, 'delta includes new upload');
+        ok(delta.changes['doc.md'] && delta.changes['doc.md'].deleted === true, 'delta includes tombstone');
+
+        const futureDelta = await (await mvApi(tokWork, 'GET', `/api/changes?since=${delta.cursor + 10}`)).json();
+        ok(futureDelta.reset === true && futureDelta.files && futureDelta.files['new.md'], 'ahead cursor triggers reset: true with full files');
       } finally {
         mvChild.kill('SIGKILL');
         fs.rmSync(mvDir, { recursive: true, force: true });

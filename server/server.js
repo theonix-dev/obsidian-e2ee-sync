@@ -118,9 +118,11 @@ function createVaultStore(name, rootDir) {
     versionsDir: path.join(rootDir, 'versions'),
     metaPath: path.join(rootDir, 'meta.json'),
     indexPath: path.join(rootDir, 'index.json'),
-    meta: { vaultId: '' },
+    meta: { vaultId: '', cursorFloor: 0 },
     index: new Map(),
     staging: new Map(),
+    cursor: 0,
+    cursorFloor: 0,
     persistIndex: null,
   };
   store.persistIndex = () => persistJson(store.indexPath, Object.fromEntries(store.index));
@@ -386,11 +388,15 @@ async function loadState(vault) {
   if (!vault.meta || typeof vault.meta.vaultId !== 'string' || vault.meta.vaultId.length < 8) {
     throw new Error(`${vault.metaPath} exists but has no valid vaultId — refusing to overwrite it.`);
   }
+  vault.cursorFloor = Number.isInteger(vault.meta.cursorFloor) && vault.meta.cursorFloor >= 0 ? vault.meta.cursorFloor : 0;
+  vault.cursor = vault.cursorFloor;
 
   try {
     const raw = JSON.parse(await fsp.readFile(vault.indexPath, 'utf8'));
     for (const [filePath, entry] of Object.entries(raw || {})) {
       if (typeof filePath === 'string' && entry && typeof entry === 'object') {
+        const seq = Number.isInteger(entry.seq) && entry.seq >= 0 ? entry.seq : 0;
+        if (seq > vault.cursor) vault.cursor = seq;
         vault.index.set(filePath.normalize('NFC'), {
           mtime: Number(entry.mtime) || 0,
           size: Number(entry.size) || 0,
@@ -402,6 +408,7 @@ async function loadState(vault) {
               ? Math.floor(Number(entry.ver))
               : 0,
           manifest: typeof entry.manifest === 'string' && /^[0-9a-f]{64}$/.test(entry.manifest) ? entry.manifest : '',
+          seq,
         });
       }
     }
@@ -556,6 +563,8 @@ async function handleUpload(req, res, url, vault) {
     await archiveCurrentVersion(vault, clientPath, target);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.rename(tmp, target); // atomic publish
+    vault.cursor += 1;
+    entry.seq = vault.cursor;
     vault.index.set(clientPath, entry);
     vault.persistIndex();
   });
@@ -703,6 +712,7 @@ async function handleUploadCommit(req, res, url, vault) {
     await archiveCurrentVersion(vault, record.path, target);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.rename(tmp, target); // atomic publish
+    vault.cursor += 1;
     vault.index.set(record.path, {
       mtime: clampClientMtime(rawMtime),
       size: totalSize,
@@ -711,6 +721,7 @@ async function handleUploadCommit(req, res, url, vault) {
       keyId,
       ver,
       manifest: record.fileManifest,
+      seq: vault.cursor,
     });
     vault.persistIndex();
   });
@@ -774,6 +785,8 @@ async function handleDelete(req, res, url, vault) {
       } catch (err) {
         if (err.code !== 'ENOENT') throw err;
       }
+      vault.cursor += 1;
+      tombstone.seq = vault.cursor;
       vault.index.set(clientPath, tombstone);
       vault.persistIndex();
     });
@@ -821,6 +834,7 @@ async function handleRestoreVersion(req, res, url, vault) {
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.copyFile(blobSrc, tmp);
     await fsp.rename(tmp, target);
+    vault.cursor += 1;
     restoredEntry = {
       mtime: Date.now(),
       size: Number(snap.size) || 0,
@@ -829,6 +843,7 @@ async function handleRestoreVersion(req, res, url, vault) {
       keyId: String(snap.keyId || ''),
       ver: Number(snap.ver) || 0,
       manifest: String(snap.manifest || ''),
+      seq: vault.cursor,
     };
     vault.index.set(clientPath, restoredEntry);
     vault.persistIndex();
@@ -842,11 +857,11 @@ async function handleRestoreVersion(req, res, url, vault) {
  * 304 instead of a full re-download and replan on every idle cycle.
  */
 function handleIndex(req, res, vault) {
-  const body = JSON.stringify({ files: Object.fromEntries(vault.index) });
+  const body = JSON.stringify({ files: Object.fromEntries(vault.index), cursor: vault.cursor });
   const etag = `"${crypto.createHash('sha256').update(body, 'utf8').digest('hex')}"`;
   const inm = String(req.headers['if-none-match'] ?? '');
   if (inm === etag || inm === '*' || inm.replace(/^W\//, '') === etag) {
-    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-store' });
+    res.writeHead(304, { ETag: etag, 'X-Sync-Cursor': String(vault.cursor), 'Cache-Control': 'no-store' });
     res.end();
     return;
   }
@@ -854,22 +869,65 @@ function handleIndex(req, res, vault) {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     ETag: etag,
+    'X-Sync-Cursor': String(vault.cursor),
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+/**
+ * BK-2: GET /api/changes?since=<cursor> — cursor-based incremental sync.
+ * Returns only entries mutated after `since` (including tombstones). If `since`
+ * predates `cursorFloor` (e.g. tombstones were GC'd) or exceeds `cursor`,
+ * responds with `reset: true` and the full `files` map.
+ */
+function handleChanges(req, res, url, vault) {
+  const rawSince = url.searchParams.get('since');
+  if (rawSince === null || rawSince === '') {
+    throw new HttpError(400, 'Missing since query parameter.');
+  }
+  const since = Number(rawSince);
+  if (!Number.isInteger(since) || since < 0 || since > MAX_SAFE_INTEGER) {
+    throw new HttpError(400, 'Invalid since cursor.');
+  }
+  if (since < vault.cursorFloor || since > vault.cursor) {
+    return sendJson(res, 200, {
+      cursor: vault.cursor,
+      reset: true,
+      files: Object.fromEntries(vault.index),
+    });
+  }
+  const changes = {};
+  for (const [filePath, entry] of vault.index) {
+    if ((entry.seq || 0) > since) {
+      changes[filePath] = entry;
+    }
+  }
+  return sendJson(res, 200, {
+    cursor: vault.cursor,
+    reset: false,
+    changes,
+  });
 }
 
 function gcTombstones(vault) {
   if (!(TOMBSTONE_TTL_DAYS > 0)) return;
   const cutoff = Date.now() - TOMBSTONE_TTL_DAYS * 86400_000;
   let removed = 0;
+  let maxPrunedSeq = vault.cursorFloor;
   for (const [filePath, entry] of vault.index) {
     if (entry.deleted && entry.mtime < cutoff) {
+      if ((entry.seq || 0) > maxPrunedSeq) maxPrunedSeq = entry.seq || 0;
       vault.index.delete(filePath);
       removed++;
     }
   }
   if (removed > 0) {
+    if (maxPrunedSeq > vault.cursorFloor) {
+      vault.cursorFloor = maxPrunedSeq;
+      vault.meta.cursorFloor = maxPrunedSeq;
+      writeJsonAtomic(vault.metaPath, vault.meta).catch(() => {});
+    }
     vault.persistIndex();
     console.log(`[gc:${vault.name}] removed ${removed} expired tombstone(s)`);
   }
@@ -900,6 +958,8 @@ const server = http.createServer((req, res) => {
         return sendJson(res, 200, { vaultId: vault.meta.vaultId });
       case 'GET /api/index':
         return handleIndex(req, res, vault);
+      case 'GET /api/changes':
+        return handleChanges(req, res, url, vault);
       case 'POST /api/upload':
         return await handleUpload(req, res, url, vault);
       case 'POST /api/upload/begin':
