@@ -242,6 +242,9 @@ export interface EngineContext {
    */
   getConfigJournal?(): Record<string, SyncRecord>;
   setConfigJournalEntry?(path: string, record: SyncRecord | null): void;
+  /** Persisted cursor + cached remote index across Obsidian restarts. */
+  getSyncCursor?(): { cursor: number | null; files: Record<string, RemoteFileInfo> | null };
+  setSyncCursor?(cursor: number | null, files: Record<string, RemoteFileInfo> | null): void;
 }
 
 // ------------------------------------------------------------ pure planner --
@@ -529,7 +532,15 @@ export class SyncEngine {
       const api = this.ensureApi(settings);
 
       // BK-2 + PROB-6: use cursor-based delta polling when we already hold a
-      // baseline snapshot; otherwise fetch /api/index conditionally via ETag.
+      // baseline snapshot (including across restarts via ctx.getSyncCursor);
+      // otherwise fetch /api/index conditionally via ETag.
+      if (this.lastSyncCursor === null && this.ctx.getSyncCursor) {
+        const persisted = this.ctx.getSyncCursor();
+        if (persisted.cursor !== null && persisted.files !== null) {
+          this.lastSyncCursor = persisted.cursor;
+          this.cachedRemoteFiles = { ...persisted.files };
+        }
+      }
       let remoteIndex: RemoteIndex;
       let nextEtag = this.lastIndexEtag;
       if (
@@ -546,11 +557,15 @@ export class SyncEngine {
             Object.assign(this.cachedRemoteFiles, delta.changes);
           }
           this.lastSyncCursor = delta.cursor;
+          this.ctx.setSyncCursor?.(this.lastSyncCursor, this.cachedRemoteFiles);
           remoteIndex = { files: this.cachedRemoteFiles, cursor: delta.cursor };
           nextEtag = '';
         } catch (err) {
           if (err instanceof ApiError && err.status === 404) {
             this.changesSupported = false;
+            this.lastSyncCursor = null;
+            this.cachedRemoteFiles = null;
+            this.ctx.setSyncCursor?.(null, null);
             const indexResult = await api.getIndex(this.lastIndexEtag || undefined);
             if (indexResult.notModified) {
               this.ctx.setStatus('synced');
@@ -579,6 +594,7 @@ export class SyncEngine {
         if (typeof remoteIndex.cursor === 'number') {
           this.lastSyncCursor = remoteIndex.cursor;
           this.cachedRemoteFiles = { ...(remoteIndex.files ?? {}) };
+          this.ctx.setSyncCursor?.(this.lastSyncCursor, this.cachedRemoteFiles);
         }
       }
 
@@ -1633,6 +1649,7 @@ export class SyncEngine {
       this.lastIndexEtag = '';
       this.lastSyncCursor = null;
       this.cachedRemoteFiles = null;
+      this.ctx.setSyncCursor?.(null, null);
 
       const remoteAll = this.canonicalizeRemote(index.files ?? {});
       const remote = new Map<string, RemoteEntry>();
@@ -1938,6 +1955,9 @@ export class SyncEngine {
       this.passwordOverride = newPassword;
       this.invalidateCrypto();
       this.lastIndexEtag = ''; // force a full cycle next run
+      this.lastSyncCursor = null;
+      this.cachedRemoteFiles = null;
+      this.ctx.setSyncCursor?.(null, null);
       this.lastSyncCursor = null;
       this.cachedRemoteFiles = null;
       await this.flushJournal(true);

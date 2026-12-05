@@ -181,4 +181,7 @@ export interface PluginData {
   journal?: Record<string, SyncRecord>;
   /** IMP-6: separate journal section for the config/ server namespace. */
   configJournal?: Record<string, SyncRecord>;
+  /** Persisted server mutation cursor + cached remote index for fast cold starts. */
+  syncCursor?: number | null;
+  cachedRemoteFiles?: Record<string, RemoteFileInfo> | null;
 }

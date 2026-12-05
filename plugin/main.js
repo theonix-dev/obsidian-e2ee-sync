@@ -1860,7 +1860,7 @@ var _SyncEngine = class _SyncEngine {
   }
   // ------------------------------------------------------------ main cycle
   async runFullSync(interactive = false) {
-    var _a2, _b, _c, _d;
+    var _a2, _b, _c, _d, _e, _f, _g, _h, _i, _j;
     if (this.running) {
       this.rerunRequested = true;
       return null;
@@ -1878,6 +1878,13 @@ var _SyncEngine = class _SyncEngine {
       }
       this.ctx.setStatus("syncing");
       const api = this.ensureApi(settings);
+      if (this.lastSyncCursor === null && this.ctx.getSyncCursor) {
+        const persisted = this.ctx.getSyncCursor();
+        if (persisted.cursor !== null && persisted.files !== null) {
+          this.lastSyncCursor = persisted.cursor;
+          this.cachedRemoteFiles = { ...persisted.files };
+        }
+      }
       let remoteIndex;
       let nextEtag = this.lastIndexEtag;
       if (this.changesSupported && this.lastSyncCursor !== null && this.cachedRemoteFiles !== null && typeof api.getChanges === "function") {
@@ -1889,11 +1896,15 @@ var _SyncEngine = class _SyncEngine {
             Object.assign(this.cachedRemoteFiles, delta.changes);
           }
           this.lastSyncCursor = delta.cursor;
+          (_d = (_c = this.ctx).setSyncCursor) == null ? void 0 : _d.call(_c, this.lastSyncCursor, this.cachedRemoteFiles);
           remoteIndex = { files: this.cachedRemoteFiles, cursor: delta.cursor };
           nextEtag = "";
         } catch (err) {
           if (err instanceof ApiError && err.status === 404) {
             this.changesSupported = false;
+            this.lastSyncCursor = null;
+            this.cachedRemoteFiles = null;
+            (_f = (_e = this.ctx).setSyncCursor) == null ? void 0 : _f.call(_e, null, null);
             const indexResult = await api.getIndex(this.lastIndexEtag || void 0);
             if (indexResult.notModified) {
               this.ctx.setStatus("synced");
@@ -1933,12 +1944,13 @@ var _SyncEngine = class _SyncEngine {
         nextEtag = indexResult.etag;
         if (typeof remoteIndex.cursor === "number") {
           this.lastSyncCursor = remoteIndex.cursor;
-          this.cachedRemoteFiles = { ...(_c = remoteIndex.files) != null ? _c : {} };
+          this.cachedRemoteFiles = { ...(_g = remoteIndex.files) != null ? _g : {} };
+          (_i = (_h = this.ctx).setSyncCursor) == null ? void 0 : _i.call(_h, this.lastSyncCursor, this.cachedRemoteFiles);
         }
       }
       const setup = await this.ensureSetup(api, password, remoteIndex);
       this.lastIndexEtag = nextEtag;
-      const remoteAll = this.canonicalizeRemote((_d = remoteIndex.files) != null ? _d : {});
+      const remoteAll = this.canonicalizeRemote((_j = remoteIndex.files) != null ? _j : {});
       const remote = /* @__PURE__ */ new Map();
       for (const [key, entry] of remoteAll) {
         if (!key.startsWith(_SyncEngine.CONFIG_PREFIX)) remote.set(key, entry);
@@ -2796,7 +2808,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
    * device on the server's current state.
    */
   async restoreFromServer(confirm) {
-    var _a2, _b, _c, _d, _e, _f, _g;
+    var _a2, _b, _c, _d, _e, _f, _g, _h, _i;
     const settings = this.ctx.getSettings();
     const password = (_a2 = this.passwordOverride) != null ? _a2 : settings.encryptionPassword;
     if (!settings.serverUrl || !settings.apiToken || !password) {
@@ -2829,7 +2841,8 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       this.lastIndexEtag = "";
       this.lastSyncCursor = null;
       this.cachedRemoteFiles = null;
-      const remoteAll = this.canonicalizeRemote((_g = index.files) != null ? _g : {});
+      (_h = (_g = this.ctx).setSyncCursor) == null ? void 0 : _h.call(_g, null, null);
+      const remoteAll = this.canonicalizeRemote((_i = index.files) != null ? _i : {});
       const remote = /* @__PURE__ */ new Map();
       for (const [key, entry] of remoteAll) {
         if (!key.startsWith(_SyncEngine.CONFIG_PREFIX)) remote.set(key, entry);
@@ -2986,7 +2999,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
    * skipped when the same rotation is rerun.
    */
   async rotatePassword(oldPassword, newPassword) {
-    var _a2, _b, _c, _d;
+    var _a2, _b, _c, _d, _e, _f;
     if (oldPassword === newPassword) {
       throw new Error("The new E2EE password must differ from the current one.");
     }
@@ -3104,6 +3117,9 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       this.passwordOverride = newPassword;
       this.invalidateCrypto();
       this.lastIndexEtag = "";
+      this.lastSyncCursor = null;
+      this.cachedRemoteFiles = null;
+      (_f = (_e = this.ctx).setSyncCursor) == null ? void 0 : _f.call(_e, null, null);
       this.lastSyncCursor = null;
       this.cachedRemoteFiles = null;
       await this.flushJournal(true);
@@ -6328,6 +6344,8 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
     this.journal = {};
     /** IMP-6: separate journal section for the config/ server namespace. */
     this.configJournal = {};
+    this.syncCursor = null;
+    this.cachedRemoteFiles = null;
     /** Live password when rememberEncryptionPassword is false (never persisted). */
     this.sessionPassword = "";
     this.statusBarEl = null;
@@ -6373,7 +6391,7 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
     return this.resolveSecret(raw);
   }
   async onload() {
-    var _a2, _b, _c, _d, _e, _f, _g;
+    var _a2, _b, _c, _d, _e, _f, _g, _h;
     const data = (_a2 = await this.loadData()) != null ? _a2 : {};
     this.settings = {
       ...DEFAULT_SETTINGS,
@@ -6383,12 +6401,14 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
     };
     this.journal = (_e = data.journal) != null ? _e : {};
     this.configJournal = (_f = data.configJournal) != null ? _f : {};
+    this.syncCursor = typeof data.syncCursor === "number" ? data.syncCursor : null;
+    this.cachedRemoteFiles = (_g = data.cachedRemoteFiles) != null ? _g : null;
     for (const key of Object.keys(this.journal)) {
       const canonical = canonicalPath(key);
       const record = this.journal[key];
       delete this.journal[key];
       if (record) {
-        (_g = record.remoteVersion) != null ? _g : record.remoteVersion = 0;
+        (_h = record.remoteVersion) != null ? _h : record.remoteVersion = 0;
         if (!this.journal[canonical]) this.journal[canonical] = record;
       }
     }
@@ -6409,7 +6429,12 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
         if (record) this.configJournal[path] = record;
         else delete this.configJournal[path];
       },
-      persist: () => this.saveData({ settings: this.settings, journal: this.journal, configJournal: this.configJournal }),
+      getSyncCursor: () => ({ cursor: this.syncCursor, files: this.cachedRemoteFiles }),
+      setSyncCursor: (cursor, files) => {
+        this.syncCursor = cursor;
+        this.cachedRemoteFiles = files;
+      },
+      persist: () => this.saveData(this.buildPersistedData()),
       setStatus: (status, message) => this.updateStatus(status, message),
       notify: (message, timeout) => new import_obsidian6.Notice(message, timeout != null ? timeout : 6e3),
       confirmMassDeletion: (deletedCount, localCount) => confirmDialog(
@@ -6509,7 +6534,7 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
   }
   onunload() {
     var _a2;
-    void this.saveData({ settings: this.settings, journal: this.journal, configJournal: this.configJournal }).catch(() => {
+    void this.saveData(this.buildPersistedData()).catch(() => {
     });
     (_a2 = this.engine) == null ? void 0 : _a2.dispose();
     if (this.autoSyncTimer !== null) window.clearInterval(this.autoSyncTimer);
@@ -6517,13 +6542,22 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
     this.oneShotTimers.clear();
   }
   // ------------------------------------------------------------- settings
-  async saveSettings() {
+  buildPersistedData() {
     const settings = {
       ...this.settings,
       encryptionPassword: this.settings.rememberEncryptionPassword ? this.settings.encryptionPassword : ""
       // session-only mode: the password never reaches data.json
     };
-    await this.saveData({ settings, journal: this.journal, configJournal: this.configJournal });
+    return {
+      settings,
+      journal: this.journal,
+      configJournal: this.configJournal,
+      syncCursor: this.syncCursor,
+      cachedRemoteFiles: this.cachedRemoteFiles
+    };
+  }
+  async saveSettings() {
+    await this.saveData(this.buildPersistedData());
   }
   /**
    * PROB-1: a password change no longer resets the journal — it streams a

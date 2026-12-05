@@ -89,6 +89,9 @@ class FakeServer {
     this.files = new Map(); // path -> { entry, bytes }
     this.staging = new Map(); // uploadId -> { path, parts: Map, manifest, chunkCount }
     this.uploadSeq = 0;
+    this.cursor = 0;
+    this.getIndexCalls = 0;
+    this.getChangesCalls = 0;
   }
 
   async sha256Hex(bytes) {
@@ -100,19 +103,31 @@ class FakeServer {
   }
 
   async getIndex() {
+    this.getIndexCalls++;
     const files = {};
     for (const [p, f] of this.files) files[p] = { ...f.entry };
-    return { index: { files }, etag: `etag-${this.files.size}`, notModified: false };
+    return { index: { files, cursor: this.cursor }, etag: `etag-${this.files.size}-${this.cursor}`, notModified: false };
+  }
+
+  async getChanges(since) {
+    this.getChangesCalls++;
+    const changes = {};
+    for (const [p, f] of this.files) {
+      if ((f.entry.seq ?? 0) > since) changes[p] = { ...f.entry };
+    }
+    return { cursor: this.cursor, reset: false, changes };
   }
 
   async upload(path, ciphertext, clientMtime, cipherHash, meta = {}) {
     const bytes = new Uint8Array(ciphertext);
     const hash = await this.sha256Hex(bytes);
     if (cipherHash && cipherHash !== hash) throw new engine.ApiError('FakeServer: hash mismatch.', 400);
+    this.cursor += 1;
     const entry = {
       mtime: clientMtime,
       size: bytes.length,
       hash,
+      seq: this.cursor,
       deleted: false,
       keyId: meta.keyId ?? '',
       ver: meta.fileVersion ?? 0,
@@ -132,8 +147,9 @@ class FakeServer {
     const f = this.files.get(path);
     if (!f) throw new engine.ApiError('Unknown path.', 404);
     if (f.entry.deleted) return { path, ...f.entry };
+    this.cursor += 1;
     const tombstone = {
-      mtime: Date.now(), size: 0, hash: '', deleted: true, keyId: '', ver: 0, manifest: '',
+      mtime: Date.now(), size: 0, hash: '', deleted: true, keyId: '', ver: 0, manifest: '', seq: this.cursor,
     };
     this.files.set(path, { entry: tombstone, bytes: null });
     return { path, ...tombstone };
@@ -201,6 +217,7 @@ class FakeServer {
     if (!this.chunkMaps) this.chunkMaps = new Map();
     this.chunkMaps.set(st.path, chunkMap);
     this.staging.delete(uploadId);
+    this.cursor += 1;
     const entry = {
       mtime: meta.clientMtime,
       size: total,
@@ -209,6 +226,7 @@ class FakeServer {
       keyId: meta.keyId,
       ver: meta.fileVersion,
       manifest: st.manifest,
+      seq: this.cursor,
     };
     this.files.set(st.path, { entry, bytes: blob });
     return { path: st.path, ...entry };
@@ -230,8 +248,9 @@ async function run() {
   const { sha256Hex, CryptoManager, saltFromVaultId } = cryptoMod;
 
   const makeDevice = (name, vault, server, opts = {}) => {
-    const journal = {};
-    const configJournal = {};
+    const journal = opts.journal ?? {};
+    const configJournal = opts.configJournal ?? {};
+    const cursorState = opts.cursorState ?? { cursor: null, files: null };
     const notices = [];
     const statuses = [];
     let persisted = 0;
@@ -262,6 +281,11 @@ async function run() {
       setConfigJournalEntry: (path, record) => {
         if (record) configJournal[path] = record;
         else delete configJournal[path];
+      },
+      getSyncCursor: () => cursorState,
+      setSyncCursor: (cursor, files) => {
+        cursorState.cursor = cursor;
+        cursorState.files = files;
       },
       persist: async () => {
         persisted++;
@@ -823,6 +847,27 @@ async function run() {
     await a.vault.createBinary('small.md', utf8('# small\n'));
     await sync(a, 'small push');
     ok(a.journal['small.md']?.baseChunkHashes === undefined, 'single-shot files have no baseline');
+  }
+
+  console.log('[18] persistent syncCursor across restarts');
+  {
+    const server = new FakeServer(cryptoMod);
+    const sharedJournal = {};
+    const sharedCursor = { cursor: null, files: null };
+    const vaultA = new FakeVault();
+    await vaultA.createBinary('hello.md', utf8('# hello\n'));
+    const a1 = makeDevice('A1', vaultA, server, { journal: sharedJournal, cursorState: sharedCursor });
+    await sync(a1, 'cold start push');
+    equal(server.getIndexCalls, 1, 'initial cold start fetches /api/index once');
+    ok(typeof sharedCursor.cursor === 'number' && sharedCursor.files !== null, 'cursor state persisted');
+
+    // Simulate Obsidian restart: fresh SyncEngine instance with persisted journal + cursorState.
+    server.getIndexCalls = 0;
+    server.getChangesCalls = 0;
+    const a2 = makeDevice('A2', vaultA, server, { journal: sharedJournal, cursorState: sharedCursor });
+    await sync(a2, 'warm restart sync');
+    equal(server.getIndexCalls, 0, 'warm restart skips full /api/index');
+    equal(server.getChangesCalls, 1, 'warm restart uses /api/changes(savedCursor)');
   }
 
   finish('engine.spec');

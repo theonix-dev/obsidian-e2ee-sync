@@ -18,7 +18,7 @@ import { currentConnectionInfo, isAutoSyncAllowed } from './connection';
 import { E2eeSyncSettingTab } from './settings';
 import { OnboardingWizardModal, shouldShowFirstRunWizard } from './onboarding';
 import { DEFAULT_CONFIG_SYNC, DEFAULT_SETTINGS } from './types';
-import type { PluginData, PluginSettings, SyncRecord, SyncStatus } from './types';
+import type { PluginData, PluginSettings, RemoteFileInfo, SyncRecord, SyncStatus } from './types';
 import type { ProgressLike } from './util';
 import { appendIgnorePattern, errorMessage, findConflictCopies, formatProgress } from './util';
 
@@ -365,6 +365,8 @@ export default class E2eeSyncPlugin extends Plugin {
   journal: Record<string, SyncRecord> = {};
   /** IMP-6: separate journal section for the config/ server namespace. */
   configJournal: Record<string, SyncRecord> = {};
+  private syncCursor: number | null = null;
+  private cachedRemoteFiles: Record<string, RemoteFileInfo> | null = null;
   engine!: SyncEngine;
 
   /** Live password when rememberEncryptionPassword is false (never persisted). */
@@ -429,6 +431,8 @@ export default class E2eeSyncPlugin extends Plugin {
     };
     this.journal = data.journal ?? {};
     this.configJournal = data.configJournal ?? {};
+    this.syncCursor = typeof data.syncCursor === 'number' ? data.syncCursor : null;
+    this.cachedRemoteFiles = data.cachedRemoteFiles ?? null;
 
     // Migrate pre-NFC journal keys so records survive the canonicalization of
     // paths (iOS/macOS NFD spellings now share one canonical key). Records
@@ -460,7 +464,12 @@ export default class E2eeSyncPlugin extends Plugin {
         if (record) this.configJournal[path] = record;
         else delete this.configJournal[path];
       },
-      persist: () => this.saveData({ settings: this.settings, journal: this.journal, configJournal: this.configJournal }),
+      getSyncCursor: () => ({ cursor: this.syncCursor, files: this.cachedRemoteFiles }),
+      setSyncCursor: (cursor, files) => {
+        this.syncCursor = cursor;
+        this.cachedRemoteFiles = files;
+      },
+      persist: () => this.saveData(this.buildPersistedData()),
       setStatus: (status, message) => this.updateStatus(status, message),
       notify: (message, timeout) => new Notice(message, timeout ?? 6000),
       confirmMassDeletion: (deletedCount, localCount) =>
@@ -586,7 +595,7 @@ export default class E2eeSyncPlugin extends Plugin {
   onunload(): void {
     // Persist any journal mutations since the last engine flush (up to 19 ops
     // can otherwise be lost when Obsidian closes mid-sync).
-    void this.saveData({ settings: this.settings, journal: this.journal, configJournal: this.configJournal }).catch(() => {});
+    void this.saveData(this.buildPersistedData()).catch(() => {});
     this.engine?.dispose();
     if (this.autoSyncTimer !== null) window.clearInterval(this.autoSyncTimer);
     for (const t of this.oneShotTimers) window.clearTimeout(t);
@@ -595,14 +604,24 @@ export default class E2eeSyncPlugin extends Plugin {
 
   // ------------------------------------------------------------- settings
 
-  async saveSettings(): Promise<void> {
+  private buildPersistedData(): PluginData {
     const settings: PluginSettings = {
       ...this.settings,
       encryptionPassword: this.settings.rememberEncryptionPassword
         ? this.settings.encryptionPassword
         : '', // session-only mode: the password never reaches data.json
     };
-    await this.saveData({ settings, journal: this.journal, configJournal: this.configJournal });
+    return {
+      settings,
+      journal: this.journal,
+      configJournal: this.configJournal,
+      syncCursor: this.syncCursor,
+      cachedRemoteFiles: this.cachedRemoteFiles,
+    };
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.buildPersistedData());
   }
 
   /**
