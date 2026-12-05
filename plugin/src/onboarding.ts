@@ -343,12 +343,12 @@ export class OnboardingWizardModal extends Modal {
     });
 
     const summary = root.createDiv({ cls: 'e2ee-wizard-summary' });
-    summary.createEl('div', { text: `Server: ${this.serverUrl}` });
-    summary.createEl('div', {
+    summary.createDiv({ text: `Server: ${this.serverUrl}` });
+    summary.createDiv({
       text: `Password storage: ${this.rememberPassword ? 'saved in plugin data' : 'session-only (memory)'}`,
     });
     if (this.serverInfo) {
-      summary.createEl('div', {
+      summary.createDiv({
         text: `Remote vault: ${this.serverInfo.fileCount} file(s) on server`,
       });
     }

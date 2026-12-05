@@ -2744,7 +2744,8 @@ var _SyncEngine = class _SyncEngine {
    * stack two modals. Null (Esc) resolves to keep-both.
    */
   askConflictResolution(path, info) {
-    const ask = this.ctx.resolveConflict;
+    var _a2;
+    const ask = (_a2 = this.ctx.resolveConflict) == null ? void 0 : _a2.bind(this.ctx);
     if (!ask) return Promise.resolve("both");
     if (!this.runInteractive && this.conflictsAsked >= CONFLICT_PROMPT_LIMIT) {
       return Promise.resolve("both");
@@ -2918,7 +2919,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
     if (file instanceof import_obsidian3.TFile) {
       this.beginIgnore(localPath);
       try {
-        await this.ctx.app.vault.trash(file, true);
+        await this.ctx.app.fileManager.trashFile(file);
       } catch (error) {
         this.ignorePaths.delete(localPath);
         throw error;
@@ -5271,13 +5272,13 @@ var SetupQrModal = class extends import_obsidian4.Modal {
     const pad = 2;
     const size = count + pad * 2;
     const wrap = this.contentEl.createDiv({ cls: "e2ee-qr-wrap" });
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const svg = createSvg("svg");
     svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
     svg.setAttribute("width", "220");
     svg.setAttribute("height", "220");
     svg.setAttribute("role", "img");
     svg.setAttribute("aria-label", "Connection setup QR code");
-    const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    const bg = createSvg("rect");
     bg.setAttribute("width", String(size));
     bg.setAttribute("height", String(size));
     bg.setAttribute("fill", "#ffffff");
@@ -5285,7 +5286,7 @@ var SetupQrModal = class extends import_obsidian4.Modal {
     for (let r = 0; r < count; r++) {
       for (let c = 0; c < count; c++) {
         if (!qr.isDark(r, c)) continue;
-        const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        const rect = createSvg("rect");
         rect.setAttribute("x", String(c + pad));
         rect.setAttribute("y", String(r + pad));
         rect.setAttribute("width", "1");
@@ -5774,7 +5775,7 @@ var E2eeSyncSettingTab = class extends import_obsidian4.PluginSettingTab {
       return;
     }
     if (key === "encryptionPassword") {
-      const password = String(value != null ? value : "");
+      const password = typeof value === "string" ? value : "";
       const oldPassword = plugin.effectivePassword;
       if (plugin.settings.rememberEncryptionPassword) {
         plugin.settings.encryptionPassword = password;
@@ -5800,7 +5801,7 @@ var E2eeSyncSettingTab = class extends import_obsidian4.PluginSettingTab {
       return;
     }
     if (key === "apiToken") {
-      plugin.settings.apiToken = String(value != null ? value : "").trim();
+      plugin.settings.apiToken = (typeof value === "string" ? value : "").trim();
       await plugin.saveSettings();
       this.refreshActionButtons();
       return;
@@ -6108,12 +6109,12 @@ var OnboardingWizardModal = class extends import_obsidian5.Modal {
       cls: "setting-item-description"
     });
     const summary = root.createDiv({ cls: "e2ee-wizard-summary" });
-    summary.createEl("div", { text: `Server: ${this.serverUrl}` });
-    summary.createEl("div", {
+    summary.createDiv({ text: `Server: ${this.serverUrl}` });
+    summary.createDiv({
       text: `Password storage: ${this.rememberPassword ? "saved in plugin data" : "session-only (memory)"}`
     });
     if (this.serverInfo) {
-      summary.createEl("div", {
+      summary.createDiv({
         text: `Remote vault: ${this.serverInfo.fileCount} file(s) on server`
       });
     }
@@ -6911,7 +6912,7 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
       report.hashMismatch,
       report.decryptFailed,
       report.failures.map((f) => `${f.path} \u2014 ${f.error}`),
-      async (repair) => {
+      (repair) => {
         if (!repair) return;
         if (this.engine.isBusy) {
           new import_obsidian6.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
@@ -6919,21 +6920,23 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
         }
         this.activeNotice = new import_obsidian6.Notice("E2EE Sync: repairing damaged files\u2026", 0);
         this.updateStatus("syncing", "repairing\u2026");
-        try {
-          const { repaired, skipped } = await this.engine.repairPaths(issues);
-          this.updateStatus(
-            repaired.length > 0 && skipped.length === 0 ? "synced" : "error",
-            skipped.length > 0 ? `${skipped.length} repair(s) skipped` : void 0
-          );
-          this.finishActiveNotice(
-            `E2EE Sync: repaired ${repaired.length} file(s) from local copies` + (skipped.length > 0 ? `; ${skipped.length} skipped (no intact local copy: ${skipped.slice(0, 3).join(", ")}\u2026)` : "."),
-            skipped.length > 0 ? 8e3 : 4e3
-          );
-        } catch (error) {
-          const msg = errorMessage(error);
-          this.updateStatus("error", msg);
-          this.finishActiveNotice(`E2EE Sync: repair failed \u2014 ${msg}`, 7e3);
-        }
+        void (async () => {
+          try {
+            const { repaired, skipped } = await this.engine.repairPaths(issues);
+            this.updateStatus(
+              repaired.length > 0 && skipped.length === 0 ? "synced" : "error",
+              skipped.length > 0 ? `${skipped.length} repair(s) skipped` : void 0
+            );
+            this.finishActiveNotice(
+              `E2EE Sync: repaired ${repaired.length} file(s) from local copies` + (skipped.length > 0 ? `; ${skipped.length} skipped (no intact local copy: ${skipped.slice(0, 3).join(", ")}\u2026)` : "."),
+              skipped.length > 0 ? 8e3 : 4e3
+            );
+          } catch (error) {
+            const msg = errorMessage(error);
+            this.updateStatus("error", msg);
+            this.finishActiveNotice(`E2EE Sync: repair failed \u2014 ${msg}`, 7e3);
+          }
+        })();
       }
     ).open();
   }

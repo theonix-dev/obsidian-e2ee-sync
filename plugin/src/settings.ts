@@ -36,14 +36,14 @@ class SetupQrModal extends Modal {
     const size = count + pad * 2;
 
     const wrap = this.contentEl.createDiv({ cls: 'e2ee-qr-wrap' });
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const svg = createSvg('svg');
     svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
     svg.setAttribute('width', '220');
     svg.setAttribute('height', '220');
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', 'Connection setup QR code');
 
-    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    const bg = createSvg('rect');
     bg.setAttribute('width', String(size));
     bg.setAttribute('height', String(size));
     bg.setAttribute('fill', '#ffffff');
@@ -52,7 +52,7 @@ class SetupQrModal extends Modal {
     for (let r = 0; r < count; r++) {
       for (let c = 0; c < count; c++) {
         if (!qr.isDark(r, c)) continue;
-        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        const rect = createSvg('rect');
         rect.setAttribute('x', String(c + pad));
         rect.setAttribute('y', String(r + pad));
         rect.setAttribute('width', '1');
@@ -568,7 +568,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
 
     // The E2EE password may live in memory only (session-only mode).
     if (key === 'encryptionPassword') {
-      const password = String(value ?? '');
+      const password = typeof value === 'string' ? value : '';
       const oldPassword = plugin.effectivePassword; // rotation verifies against it
       if (plugin.settings.rememberEncryptionPassword) {
         plugin.settings.encryptionPassword = password;
@@ -598,7 +598,7 @@ export class E2eeSyncSettingTab extends PluginSettingTab {
     }
 
     if (key === 'apiToken') {
-      plugin.settings.apiToken = String(value ?? '').trim();
+      plugin.settings.apiToken = (typeof value === 'string' ? value : '').trim();
       await plugin.saveSettings();
       this.refreshActionButtons();
       return;

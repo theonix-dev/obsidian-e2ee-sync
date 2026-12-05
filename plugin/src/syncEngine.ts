@@ -51,7 +51,6 @@ import type { RemoteVersionInfo } from './api';
 import {
   IGNORE_FILE,
   VERIFIER_LEGACY_PATH,
-  VERIFIER_PREFIX,
   canonicalPath,
   countPendingRemoteChanges,
   findCaseVariant,
@@ -88,7 +87,7 @@ import {
   sha256Hex,
   toHex,
 } from './crypto';
-import type { ConfigSyncSettings, PluginSettings, RemoteFileInfo, RemoteIndex, SyncRecord, SyncStatus } from './types';
+import type { PluginSettings, RemoteFileInfo, RemoteIndex, SyncRecord, SyncStatus } from './types';
 import { cdcChunkSlices } from './cdc';
 import { ignoreMatcherFromSources } from './ignore';
 import type { IgnoreMatcher } from './ignore';
@@ -945,8 +944,8 @@ export class SyncEngine {
         slices.push([o, Math.min(o + CHUNK_PLAINTEXT_BYTES, bytes.length)]);
       }
     }
-    const chunkHashes: string[] = new Array(slices.length);
-    const chunkHashBytes: Uint8Array[] = new Array(slices.length);
+    const chunkHashes = new Array<string>(slices.length);
+    const chunkHashBytes = new Array<Uint8Array>(slices.length);
     let manifestInput = new Uint8Array(slices.length * 32);
     for (let i = 0; i < slices.length; i++) {
       const [o, end] = slices[i];
@@ -1018,7 +1017,7 @@ export class SyncEngine {
       }
     }
 
-    const cipherHashes: string[] = new Array(slices.length);
+    const cipherHashes = new Array<string>(slices.length);
     let completedChunks = 0;
     for (let i = 0; i < slices.length; i++) {
       const partIdx = i + 1;
@@ -1055,7 +1054,7 @@ export class SyncEngine {
       const [o, end] = slices[i];
       const chunkPlain = bytes.slice(o, end);
       const packet = await setup.crypto.encryptChunkV4(
-        chunkPlain.buffer as ArrayBuffer, setup.salt, path, chunkHashBytes[i],
+        chunkPlain.buffer, setup.salt, path, chunkHashBytes[i],
       );
       cipherHashes[i] = await sha256Hex(new Uint8Array(packet));
       await this.putChunkWithRetry(setup, activeUploadId, partIdx, packet);
@@ -1321,8 +1320,8 @@ export class SyncEngine {
       if (!localByHash.has(h)) localByHash.set(h, slice);
     }
 
-    const assembledChunks: Uint8Array[] = new Array(mf.chunkCount);
-    const chunkHashes: string[] = new Array(mf.chunkCount);
+    const assembledChunks = new Array<Uint8Array>(mf.chunkCount);
+    const chunkHashes = new Array<string>(mf.chunkCount);
     let totalBytes = 0;
 
     // Fetch missing/changed chunks in parallel via bounded pool.
@@ -1363,7 +1362,7 @@ export class SyncEngine {
     }
 
     return {
-      plaintext: out.buffer as ArrayBuffer,
+      plaintext: out.buffer,
       packetVersion: mf.version,
       chunkHashes,
       cipherHashes: parts.slice(1).map((p) => p.hash),
@@ -1459,7 +1458,7 @@ export class SyncEngine {
 
     // 1. Write the merged note locally (our own write must not re-trigger sync).
     const mergedBytes = new TextEncoder().encode(result.text);
-    const mergedBuffer = mergedBytes.buffer as ArrayBuffer;
+    const mergedBuffer = mergedBytes.buffer;
     const localPath = op.localPath ?? op.local.path;
     this.beginIgnore(localPath);
     try {
@@ -1501,7 +1500,7 @@ export class SyncEngine {
    * stack two modals. Null (Esc) resolves to keep-both.
    */
   private askConflictResolution(path: string, info?: ConflictInfo): Promise<ConflictResolution | null> {
-    const ask = this.ctx.resolveConflict;
+    const ask = this.ctx.resolveConflict?.bind(this.ctx);
     if (!ask) return Promise.resolve('both');
     if (!this.runInteractive && this.conflictsAsked >= CONFLICT_PROMPT_LIMIT) {
       return Promise.resolve('both');
@@ -1704,7 +1703,7 @@ export class SyncEngine {
     if (file instanceof TFile) {
       this.beginIgnore(localPath);
       try {
-        await this.ctx.app.vault.trash(file, true); // system trash; .trash is excluded from sync
+        await this.ctx.app.fileManager.trashFile(file); // respects user's deletion preference; .trash is excluded from sync
       } catch (error) {
         this.ignorePaths.delete(localPath);
         throw error;
@@ -2294,7 +2293,7 @@ export class SyncEngine {
   private async seedVerifier(setup: SyncSetup): Promise<void> {
     const path = verifierPathFor(setup.keyIdHex);
     const packet = await setup.crypto.encrypt(
-      VERIFIER_PLAINTEXT.buffer as ArrayBuffer,
+      VERIFIER_PLAINTEXT.buffer,
       setup.salt,
       path,
       1,

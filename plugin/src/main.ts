@@ -422,7 +422,7 @@ export default class E2eeSyncPlugin extends Plugin {
   }
 
   async onload(): Promise<void> {
-    const data: PluginData = (await this.loadData()) ?? {};
+    const data = ((await this.loadData()) ?? {}) as PluginData;
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...(data.settings ?? {}),
@@ -848,7 +848,7 @@ export default class E2eeSyncPlugin extends Plugin {
       report.hashMismatch,
       report.decryptFailed,
       report.failures.map((f) => `${f.path} — ${f.error}`),
-      async (repair) => {
+      (repair) => {
         if (!repair) return;
         if (this.engine.isBusy) {
           new Notice('E2EE Sync: another sync operation is already in progress.', 3500);
@@ -856,8 +856,9 @@ export default class E2eeSyncPlugin extends Plugin {
         }
         this.activeNotice = new Notice('E2EE Sync: repairing damaged files…', 0);
         this.updateStatus('syncing', 'repairing…');
-        try {
-          const { repaired, skipped } = await this.engine.repairPaths(issues);
+        void (async () => {
+          try {
+            const { repaired, skipped } = await this.engine.repairPaths(issues);
           this.updateStatus(
             repaired.length > 0 && skipped.length === 0 ? 'synced' : 'error',
             skipped.length > 0 ? `${skipped.length} repair(s) skipped` : undefined,
@@ -872,6 +873,7 @@ export default class E2eeSyncPlugin extends Plugin {
           this.updateStatus('error', msg);
           this.finishActiveNotice(`E2EE Sync: repair failed — ${msg}`, 7000);
         }
+        })();
       },
     ).open();
   }

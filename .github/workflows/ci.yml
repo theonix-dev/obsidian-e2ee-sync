@@ -41,6 +41,10 @@ jobs:
         working-directory: plugin
         run: npm ci --no-fund --no-audit
 
+      - name: Lint (ESLint + obsidianmd)
+        working-directory: plugin
+        run: npm run lint
+
       - name: Build (typecheck + esbuild bundle)
         working-directory: plugin
         run: npm run build

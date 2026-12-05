@@ -293,7 +293,7 @@ export class SyncApi {
     reuse?: Record<string, string>; // BK-6: partIndex -> expected ciphertext SHA-256
   }): Promise<{ uploadId: string; reused?: number[] }> {
     const response = await this.request('POST', this.buildUrl('/api/upload/begin'), {
-      body: new TextEncoder().encode(JSON.stringify(request)).buffer as ArrayBuffer,
+      body: new TextEncoder().encode(JSON.stringify(request)).buffer,
       headers: { 'Content-Type': 'application/json' },
     });
     return this.parseJson<{ uploadId: string; reused?: number[] }>(response);

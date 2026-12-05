@@ -98,7 +98,7 @@ function subtle(): SubtleCrypto {
  * for the small fixed-size inputs (password, salt, IV).
  */
 function copyBuffer(view: Uint8Array): ArrayBuffer {
-  return view.slice().buffer as ArrayBuffer;
+  return view.slice().buffer;
 }
 
 const encoder = new TextEncoder();
@@ -108,7 +108,7 @@ function aadV2(path: string): ArrayBuffer {
   const aad = new Uint8Array(1 + p.length);
   aad[0] = PACKET_V2;
   aad.set(p, 1);
-  return aad.buffer as ArrayBuffer;
+  return aad.buffer;
 }
 
 /**
@@ -143,7 +143,7 @@ function aadV3(
   dv.setUint32(o, chunkIndex >>> 0, false);
   o += CHUNK_INDEX_BYTES;
   if (fileManifest) aad.set(fileManifest, o);
-  return aad.buffer as ArrayBuffer;
+  return aad.buffer;
 }
 
 /**
@@ -169,7 +169,7 @@ function aadV4Chunk(
   dv.setUint32(o, ctLen, false);
   o += CT_LEN_BYTES;
   aad.set(plainHash, o);
-  return aad.buffer as ArrayBuffer;
+  return aad.buffer;
 }
 
 /**
@@ -201,7 +201,7 @@ function aadV4Manifest(
   dv.setUint32(o, CHUNK_INDEX_MANIFEST, false);
   o += CHUNK_INDEX_BYTES;
   aad.set(fileManifest, o);
-  return aad.buffer as ArrayBuffer;
+  return aad.buffer;
 }
 
 /** u64 BE write without BigInt (ES2018 lib): safe for versions up to 2^53. */
@@ -392,7 +392,7 @@ async function sealV3(
   dv.setUint32(verOff + VERSION_BYTES, ctLen, false); // ciphertext bytes w/o tag
   dv.setUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, chunkIndex >>> 0, false);
   packet.set(ciphertext, V3_HEADER_BYTES);
-  return packet.buffer as ArrayBuffer;
+  return packet.buffer;
 }
 
 /**
@@ -463,7 +463,7 @@ async function sealV4(
   dv.setUint32(verOff + VERSION_BYTES, ctLen, false);
   dv.setUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, chunkIndex >>> 0, false);
   packet.set(ciphertext, V3_HEADER_BYTES);
-  return packet.buffer as ArrayBuffer;
+  return packet.buffer;
 }
 
 /** BK-6: encrypt one content-addressed reusable data chunk (v4). */
@@ -726,7 +726,7 @@ export async function decryptChunked(
     out.set(new Uint8Array(c), o);
     o += c.byteLength;
   }
-  return { plaintext: out.buffer as ArrayBuffer, keyId, version, chunkCount: chunks.length };
+  return { plaintext: out.buffer, keyId, version, chunkCount: chunks.length };
 }
 
 export interface DecryptedManifestV4 {
@@ -890,7 +890,7 @@ async function decryptChunkedV4(
     out.set(new Uint8Array(c), o);
     o += c.byteLength;
   }
-  return { plaintext: out.buffer as ArrayBuffer, keyId: mf.keyId, version: mf.version, chunkCount: mf.chunkCount };
+  return { plaintext: out.buffer, keyId: mf.keyId, version: mf.version, chunkCount: mf.chunkCount };
 }
 
 /**

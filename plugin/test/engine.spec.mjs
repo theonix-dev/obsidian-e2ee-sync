@@ -286,7 +286,7 @@ async function run() {
       },
     };
     const eng = new SyncEngine({
-      app: { vault },
+      app: { vault, fileManager: { trashFile: (f) => vault.trash(f, true) } },
       getSettings: () => ({ ...settings, configSync: { ...settings.configSync } }),
       getJournal: () => journal,
       setJournalEntry: (path, record) => {
