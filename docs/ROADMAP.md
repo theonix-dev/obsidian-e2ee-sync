@@ -503,14 +503,14 @@ heuristic that lies.
 
 # Backlog (unscheduled; revisit after Section B)
 
-| ID | Item | Why parked |
+| ID | Item | Status / Notes |
 |---|---|---|
 | BK-1 | Multiple vaults per server | ✅ **DONE in 0.3.9** — `VAULT_TOKENS` in `server/server.js` isolates per-token vault directories/indexes. |
-| BK-2 | Deletion log + sync cursors | Tombstone TTL semantics are safe at current scale; relevant at 100k+ files. |
+| BK-2 | Deletion log + sync cursors | ✅ **DONE** — monotonic `seq` cursor on server mutations + `GET /api/changes?since=<cursor>` with `reset: true` fallback + client delta polling in `SyncEngine`. |
 | BK-3 | Formal unit tests for `crypto.ts` (vitest, Node WebCrypto) | ✅ **DONE in 0.3.0** — covered by `plugin/test/crypto.spec.mjs` (Node WebCrypto runner instead of vitest). |
-| BK-4 | First-run onboarding wizard | Partially addressed in `0.3.9`–`0.3.10` (`Copy setup` / `Import setup` + `SetupQrModal`); full step-by-step wizard still parked. |
-| BK-5 | minisign signatures beyond GitHub attestations | Attestations already generated; marginal gain. |
-| BK-6 | Server-side chunk reuse for true delta uploads | IMP-7 ships the CDC boundaries and the journal baseline; re-uploading only changed chunks needs a staging protocol that references the previous blob (server change + AAD design that keeps rollback detection). |
+| BK-4 | First-run onboarding wizard | ✅ **DONE** — 3-step `OnboardingWizardModal` (setup code/manual + connection test, E2EE password + server keyId verify, Sync/Restore finish) auto-shown on fresh installs + command/settings trigger. |
+| BK-5 | minisign signatures beyond GitHub attestations | ✅ **DONE** — `.github/workflows/release.yml` generates `SHA256SUMS` and signs release artifacts (`*.minisig`) when `MINISIGN_SECRET_KEY` is configured. |
+| BK-6 | Server-side chunk reuse for true delta uploads | ✅ **DONE** — packet v4 (`encryptChunkV4` + `encryptManifestV4`), server `chunkmaps/` + `reuse` in `/api/upload/begin`, preserving rollback and anti-splicing AAD protection. |
 
 # Explicitly rejected (recorded so they are not relitigated)
 

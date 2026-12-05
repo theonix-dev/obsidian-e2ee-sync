@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **BK-2 · Deletion log & cursor-based incremental sync.** `server/server.js` assigns a monotonic `seq` cursor to every index mutation/tombstone and serves `GET /api/changes?since=<cursor>` (with `reset: true` when `since` predates pruned tombstones); `SyncEngine` uses cursor delta polling with automatic fallback to `/api/index`.
+- **BK-4 · First-run onboarding wizard.** Added a 3-step `OnboardingWizardModal` (server connection / setup code + live test, E2EE password + server key verification, and initial Sync/Restore choice), triggered automatically on unconfigured installs and via Settings / `Open setup wizard`.
+- **BK-5 · Checksums & minisign release signing.** `.github/workflows/release.yml` generates `SHA256SUMS` and signs release artifacts (`*.minisig`) when `MINISIGN_SECRET_KEY` is configured.
+- **BK-6 · Server-side chunk reuse (true delta uploads).** Added packet format `v4` (`encryptChunkV4` + `encryptManifestV4` preserving rollback and anti-splicing AAD guarantees), server `chunkmaps/` tracking, and `reuse` support in `POST /api/upload/begin` so unchanged CDC chunks are copied server-side without re-uploading.
+
 ## [0.3.10] — 2026-12-05
 
 ### Added

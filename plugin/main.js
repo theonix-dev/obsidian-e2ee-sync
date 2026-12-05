@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => E2eeSyncPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 
 // src/api.ts
 var import_obsidian = require("obsidian");
@@ -179,6 +179,22 @@ var SyncApi = class {
     const newEtag = (_a2 = this.responseHeader(response, "etag")) != null ? _a2 : "";
     return { index, etag: newEtag, notModified: false };
   }
+  /**
+   * BK-2: incremental index delta since `since`. Returns only entries mutated
+   * after `since` (including tombstones), or `reset: true` with the full
+   * `files` map when the cursor predates pruned tombstones.
+   */
+  async getChanges(since) {
+    const response = await this.request(
+      "GET",
+      this.buildUrl("/api/changes", { since: String(since) })
+    );
+    const data = this.parseJson(response);
+    if (!data || typeof data !== "object" || typeof data.cursor !== "number") {
+      throw new ApiError('Server changes response is missing "cursor".', 0);
+    }
+    return data;
+  }
   /** Case-insensitive header lookup on a requestUrl response. */
   responseHeader(response, name) {
     const headers = response.headers;
@@ -209,7 +225,7 @@ var SyncApi = class {
     return this.parseJson(response);
   }
   // ------------------------------------------------ chunked transport (v3)
-  /** Begin a resumable chunked upload; returns the staging upload id. */
+  /** Begin a resumable chunked upload; returns the staging upload id (and any server-reused chunk indices). */
   async beginUpload(request) {
     const response = await this.request("POST", this.buildUrl("/api/upload/begin"), {
       body: new TextEncoder().encode(JSON.stringify(request)).buffer,
@@ -309,9 +325,11 @@ var PACKET_V1_BYTES = SALT_BYTES + IV_BYTES + 16;
 var PACKET_V2 = 2;
 var PACKET_V2_BYTES = 1 + SALT_BYTES + IV_BYTES + 16;
 var PACKET_V3 = 3;
+var PACKET_V4 = 4;
 var V3_HEADER_BYTES = 1 + KEY_ID_BYTES + SALT_BYTES + IV_BYTES + VERSION_BYTES + CT_LEN_BYTES + CHUNK_INDEX_BYTES;
 var MIN_V3_BYTES = V3_HEADER_BYTES + 16;
 var CHUNK_INDEX_SINGLE = 4294967295;
+var CHUNK_INDEX_MANIFEST = 4294967294;
 var MAX_VERSION = Number.MAX_SAFE_INTEGER;
 var CryptoError = class extends Error {
   constructor(message) {
@@ -357,6 +375,42 @@ function aadV3(path, keyId, version, ctLen, chunkIndex, fileManifest) {
   dv.setUint32(o, chunkIndex >>> 0, false);
   o += CHUNK_INDEX_BYTES;
   if (fileManifest) aad.set(fileManifest, o);
+  return aad.buffer;
+}
+function aadV4Chunk(path, keyId, ctLen, plainHash) {
+  const p = encoder.encode(path.normalize("NFC"));
+  const aad = new Uint8Array(1 + KEY_ID_BYTES + p.length + CT_LEN_BYTES + MANIFEST_BYTES);
+  let o = 0;
+  aad[o++] = PACKET_V4;
+  aad.set(keyId, o);
+  o += KEY_ID_BYTES;
+  aad.set(p, o);
+  o += p.length;
+  const dv = new DataView(aad.buffer);
+  dv.setUint32(o, ctLen, false);
+  o += CT_LEN_BYTES;
+  aad.set(plainHash, o);
+  return aad.buffer;
+}
+function aadV4Manifest(path, keyId, version, ctLen, fileManifest) {
+  const p = encoder.encode(path.normalize("NFC"));
+  const aad = new Uint8Array(
+    1 + KEY_ID_BYTES + p.length + VERSION_BYTES + CT_LEN_BYTES + CHUNK_INDEX_BYTES + MANIFEST_BYTES
+  );
+  let o = 0;
+  aad[o++] = PACKET_V4;
+  aad.set(keyId, o);
+  o += KEY_ID_BYTES;
+  aad.set(p, o);
+  o += p.length;
+  const dv = new DataView(aad.buffer);
+  writeU64BE(dv, o, version);
+  o += VERSION_BYTES;
+  dv.setUint32(o, ctLen, false);
+  o += CT_LEN_BYTES;
+  dv.setUint32(o, CHUNK_INDEX_MANIFEST, false);
+  o += CHUNK_INDEX_BYTES;
+  aad.set(fileManifest, o);
   return aad.buffer;
 }
 function writeU64BE(dv, offset, value) {
@@ -436,7 +490,7 @@ async function saltFromVaultId(vaultId) {
 }
 function peekV3(packet) {
   const bytes = packet instanceof Uint8Array ? packet : new Uint8Array(packet);
-  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V3) return null;
+  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V3 && bytes[0] !== PACKET_V4) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const keyId = toHex(bytes.subarray(1, 1 + KEY_ID_BYTES));
   const version = readU64BE(dv, 1 + KEY_ID_BYTES + SALT_BYTES + IV_BYTES);
@@ -491,6 +545,60 @@ async function encryptChunk(plaintextChunk, key, keyId, salt, path, version, chu
     throw new CryptoError("fileManifest must be exactly 32 bytes.");
   }
   return sealV3(plaintextChunk, key, keyId, salt, path, version, chunkIndex, fileManifest);
+}
+async function sealV4(pt, key, keyId, salt, version, chunkIndex, aad) {
+  const iv = window.crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const ctLen = pt.length;
+  const ciphertext = new Uint8Array(
+    await subtle().encrypt(
+      { name: "AES-GCM", iv, additionalData: aad },
+      key,
+      pt
+    )
+  );
+  const packet = new Uint8Array(V3_HEADER_BYTES + ciphertext.length);
+  const dv = new DataView(packet.buffer);
+  packet[0] = PACKET_V4;
+  packet.set(keyId, 1);
+  packet.set(salt, 1 + KEY_ID_BYTES);
+  packet.set(iv, 1 + KEY_ID_BYTES + SALT_BYTES);
+  const verOff = 1 + KEY_ID_BYTES + SALT_BYTES + IV_BYTES;
+  writeU64BE(dv, verOff, version);
+  dv.setUint32(verOff + VERSION_BYTES, ctLen, false);
+  dv.setUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, chunkIndex >>> 0, false);
+  packet.set(ciphertext, V3_HEADER_BYTES);
+  return packet.buffer;
+}
+async function encryptChunkV4(plaintextChunk, key, keyId, salt, path, plainHash) {
+  if (salt.length !== SALT_BYTES) throw new CryptoError(`Salt must be exactly ${SALT_BYTES} bytes.`);
+  if (plainHash.length !== MANIFEST_BYTES) throw new CryptoError("plainHash must be exactly 32 bytes.");
+  const pt = new Uint8Array(plaintextChunk);
+  return sealV4(pt, key, keyId, salt, 0, 0, aadV4Chunk(path, keyId, pt.length, plainHash));
+}
+async function encryptManifestV4(chunkPlainHashes, key, keyId, salt, path, version, fileManifest) {
+  if (salt.length !== SALT_BYTES) throw new CryptoError(`Salt must be exactly ${SALT_BYTES} bytes.`);
+  if (fileManifest.length !== MANIFEST_BYTES) throw new CryptoError("fileManifest must be exactly 32 bytes.");
+  const ver = assertVersionRange(version);
+  const payload = new Uint8Array(VERSION_BYTES + 4 + MANIFEST_BYTES + chunkPlainHashes.length * MANIFEST_BYTES);
+  const dv = new DataView(payload.buffer);
+  writeU64BE(dv, 0, ver);
+  dv.setUint32(VERSION_BYTES, chunkPlainHashes.length, false);
+  payload.set(fileManifest, VERSION_BYTES + 4);
+  let off = VERSION_BYTES + 4 + MANIFEST_BYTES;
+  for (const h of chunkPlainHashes) {
+    if (h.length !== MANIFEST_BYTES) throw new CryptoError("Chunk hash must be 32 bytes.");
+    payload.set(h, off);
+    off += MANIFEST_BYTES;
+  }
+  return sealV4(
+    payload,
+    key,
+    keyId,
+    salt,
+    ver,
+    CHUNK_INDEX_MANIFEST,
+    aadV4Manifest(path, keyId, ver, payload.length, fileManifest)
+  );
 }
 async function decryptAttempt(bytes, offset, keyForSalt, aad) {
   const salt = bytes.slice(offset, offset + SALT_BYTES);
@@ -582,7 +690,11 @@ async function decryptChunked(blob, keyForSalt, path, fileManifest) {
     throw new CryptoError("fileManifest must be exactly 32 bytes.");
   }
   const bytes = new Uint8Array(blob);
-  if (bytes.length === 0 || bytes[0] !== PACKET_V3) {
+  if (bytes.length === 0) throw foreignOrCorrupt(path);
+  if (bytes[0] === PACKET_V4) {
+    return decryptChunkedV4(bytes, keyForSalt, path, fileManifest);
+  }
+  if (bytes[0] !== PACKET_V3) {
     throw foreignOrCorrupt(path);
   }
   const chunks = [];
@@ -641,6 +753,103 @@ async function decryptChunked(blob, keyForSalt, path, fileManifest) {
   }
   return { plaintext: out.buffer, keyId, version, chunkCount: chunks.length };
 }
+async function decryptChunkedV4(bytes, keyForSalt, path, fileManifest) {
+  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V4) {
+    throw foreignOrCorrupt(path);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hdrKeyId = bytes.slice(1, 1 + KEY_ID_BYTES);
+  const salt = bytes.slice(1 + KEY_ID_BYTES, 1 + KEY_ID_BYTES + SALT_BYTES);
+  const ivOff = 1 + KEY_ID_BYTES + SALT_BYTES;
+  const iv = copyBuffer(bytes.slice(ivOff, ivOff + IV_BYTES));
+  const verOff = ivOff + IV_BYTES;
+  const version = readU64BE(dv, verOff);
+  const ctLen = dv.getUint32(verOff + VERSION_BYTES, false);
+  const chunkIndex = dv.getUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, false);
+  const ctEnd = V3_HEADER_BYTES + ctLen + 16;
+  if (chunkIndex !== CHUNK_INDEX_MANIFEST || ctEnd > bytes.length || !Number.isFinite(version) || version < 1 || version > MAX_VERSION) {
+    throw foreignOrCorrupt(path);
+  }
+  const key = await keyForSalt(salt);
+  let manifestPlain;
+  try {
+    manifestPlain = await subtle().decrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: aadV4Manifest(path, hdrKeyId, version, ctLen, fileManifest)
+      },
+      key,
+      copyBuffer(bytes.subarray(V3_HEADER_BYTES, ctEnd))
+    );
+  } catch (e) {
+    throw foreignOrCorrupt(path);
+  }
+  const mp = new Uint8Array(manifestPlain);
+  if (mp.length < VERSION_BYTES + 4 + MANIFEST_BYTES) throw foreignOrCorrupt(path);
+  const mdv = new DataView(mp.buffer, mp.byteOffset, mp.byteLength);
+  const mVer = readU64BE(mdv, 0);
+  const chunkCount = mdv.getUint32(VERSION_BYTES, false);
+  const mManifest = mp.subarray(VERSION_BYTES + 4, VERSION_BYTES + 4 + MANIFEST_BYTES);
+  if (mVer !== version || chunkCount < 1 || !bytesEqual(mManifest, fileManifest) || mp.length !== VERSION_BYTES + 4 + MANIFEST_BYTES + chunkCount * MANIFEST_BYTES) {
+    throw foreignOrCorrupt(path);
+  }
+  const hashConcat = mp.subarray(VERSION_BYTES + 4 + MANIFEST_BYTES);
+  const computedManifest = new Uint8Array(await subtle().digest("SHA-256", copyBuffer(hashConcat)));
+  if (!bytesEqual(computedManifest, fileManifest)) {
+    throw foreignOrCorrupt(path);
+  }
+  const keyId = toHex(hdrKeyId);
+  const chunks = [];
+  let offset = ctEnd;
+  for (let i = 0; i < chunkCount; i++) {
+    if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
+      throw foreignOrCorrupt(path);
+    }
+    const cKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
+    if (toHex(cKeyId) !== keyId) throw foreignOrCorrupt(path);
+    const cSalt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
+    const cIvOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
+    const cIv = copyBuffer(bytes.slice(cIvOff, cIvOff + IV_BYTES));
+    const cVerOff = cIvOff + IV_BYTES;
+    const cCtLen = dv.getUint32(cVerOff + VERSION_BYTES, false);
+    const cIdx = dv.getUint32(cVerOff + VERSION_BYTES + CT_LEN_BYTES, false);
+    const cStart = offset + V3_HEADER_BYTES;
+    const cEnd = cStart + cCtLen + 16;
+    if (cIdx === CHUNK_INDEX_MANIFEST || cEnd > bytes.length) throw foreignOrCorrupt(path);
+    const expectedPlainHash = hashConcat.subarray(i * MANIFEST_BYTES, (i + 1) * MANIFEST_BYTES);
+    const cKey = await keyForSalt(cSalt);
+    let pt;
+    try {
+      pt = await subtle().decrypt(
+        {
+          name: "AES-GCM",
+          iv: cIv,
+          additionalData: aadV4Chunk(path, cKeyId, cCtLen, expectedPlainHash)
+        },
+        cKey,
+        copyBuffer(bytes.subarray(cStart, cEnd))
+      );
+    } catch (e) {
+      throw foreignOrCorrupt(path);
+    }
+    const actualPlainHash = new Uint8Array(await subtle().digest("SHA-256", pt));
+    if (!bytesEqual(actualPlainHash, expectedPlainHash)) {
+      throw foreignOrCorrupt(path);
+    }
+    chunks.push(pt);
+    offset = cEnd;
+  }
+  if (offset !== bytes.length) throw foreignOrCorrupt(path);
+  const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) {
+    out.set(new Uint8Array(c), o);
+    o += c.byteLength;
+  }
+  return { plaintext: out.buffer, keyId, version, chunkCount };
+}
 var CryptoManager = class {
   constructor(password, expectedSalt = null) {
     this.password = password;
@@ -669,6 +878,14 @@ var CryptoManager = class {
   async encryptChunk(plaintextChunk, salt, path, version, chunkIndex, fileManifest) {
     const km = await this.keyMaterial(salt);
     return encryptChunk(plaintextChunk, km.key, km.keyId, salt, path, version, chunkIndex, fileManifest);
+  }
+  async encryptChunkV4(plaintextChunk, salt, path, plainHash) {
+    const km = await this.keyMaterial(salt);
+    return encryptChunkV4(plaintextChunk, km.key, km.keyId, salt, path, plainHash);
+  }
+  async encryptManifestV4(chunkPlainHashes, salt, path, version, fileManifest) {
+    const km = await this.keyMaterial(salt);
+    return encryptManifestV4(chunkPlainHashes, km.key, km.keyId, salt, path, version, fileManifest);
   }
   async decrypt(packet, path) {
     return decryptBuffer(packet, (salt) => this.keyForSalt(salt), path);
@@ -1427,6 +1644,10 @@ var _SyncEngine = class _SyncEngine {
     this.passwordOverride = null;
     /** ETag of the last fully processed index (PROB-6 idle-cycle shortcut). */
     this.lastIndexEtag = "";
+    /** BK-2: last monotonic server cursor + cached remote index for delta polling. */
+    this.lastSyncCursor = null;
+    this.cachedRemoteFiles = null;
+    this.changesSupported = true;
     /** True while a password rotation is streaming re-encryption (PROB-1). */
     this.rotating = false;
     /** True while the current run was started explicitly by the user (IMP-2). */
@@ -1636,7 +1857,7 @@ var _SyncEngine = class _SyncEngine {
   }
   // ------------------------------------------------------------ main cycle
   async runFullSync(interactive = false) {
-    var _a2, _b;
+    var _a2, _b, _c, _d;
     if (this.running) {
       this.rerunRequested = true;
       return null;
@@ -1654,23 +1875,67 @@ var _SyncEngine = class _SyncEngine {
       }
       this.ctx.setStatus("syncing");
       const api = this.ensureApi(settings);
-      const indexResult = await api.getIndex(this.lastIndexEtag || void 0);
-      if (indexResult.notModified) {
-        this.ctx.setStatus("synced");
-        return {
-          pushed: 0,
-          pulled: 0,
-          conflicts: 0,
-          merged: 0,
-          skipped: 0,
-          deletedLocal: 0,
-          deletedRemote: 0,
-          failures: []
-        };
+      let remoteIndex;
+      let nextEtag = this.lastIndexEtag;
+      if (this.changesSupported && this.lastSyncCursor !== null && this.cachedRemoteFiles !== null && typeof api.getChanges === "function") {
+        try {
+          const delta = await api.getChanges(this.lastSyncCursor);
+          if (delta.reset) {
+            this.cachedRemoteFiles = { ...(_b = delta.files) != null ? _b : {} };
+          } else if (delta.changes) {
+            Object.assign(this.cachedRemoteFiles, delta.changes);
+          }
+          this.lastSyncCursor = delta.cursor;
+          remoteIndex = { files: this.cachedRemoteFiles, cursor: delta.cursor };
+          nextEtag = "";
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            this.changesSupported = false;
+            const indexResult = await api.getIndex(this.lastIndexEtag || void 0);
+            if (indexResult.notModified) {
+              this.ctx.setStatus("synced");
+              return {
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                merged: 0,
+                skipped: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                failures: []
+              };
+            }
+            remoteIndex = indexResult.index;
+            nextEtag = indexResult.etag;
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        const indexResult = await api.getIndex(this.lastIndexEtag || void 0);
+        if (indexResult.notModified) {
+          this.ctx.setStatus("synced");
+          return {
+            pushed: 0,
+            pulled: 0,
+            conflicts: 0,
+            merged: 0,
+            skipped: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            failures: []
+          };
+        }
+        remoteIndex = indexResult.index;
+        nextEtag = indexResult.etag;
+        if (typeof remoteIndex.cursor === "number") {
+          this.lastSyncCursor = remoteIndex.cursor;
+          this.cachedRemoteFiles = { ...(_c = remoteIndex.files) != null ? _c : {} };
+        }
       }
-      const setup = await this.ensureSetup(api, password, indexResult.index);
-      this.lastIndexEtag = indexResult.etag;
-      const remoteAll = this.canonicalizeRemote((_b = indexResult.index.files) != null ? _b : {});
+      const setup = await this.ensureSetup(api, password, remoteIndex);
+      this.lastIndexEtag = nextEtag;
+      const remoteAll = this.canonicalizeRemote((_d = remoteIndex.files) != null ? _d : {});
       const remote = /* @__PURE__ */ new Map();
       for (const [key, entry] of remoteAll) {
         if (!key.startsWith(_SyncEngine.CONFIG_PREFIX)) remote.set(key, entry);
@@ -1908,7 +2173,7 @@ var _SyncEngine = class _SyncEngine {
   }
   /** Read, encrypt and upload one vault file; then update its journal entry. */
   async doPush(op, setup, summary) {
-    var _a2, _b;
+    var _a2, _b, _c;
     const file = this.ctx.app.vault.getAbstractFileByPath(
       (_a2 = op.localPath) != null ? _a2 : op.local ? op.local.path : op.path
     );
@@ -1935,7 +2200,7 @@ var _SyncEngine = class _SyncEngine {
       remoteVersion: version
     };
     this.setMergeBase(op.path, journalEntry, plaintext);
-    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes, (_c = uploaded.cipherHashes) != null ? _c : null);
     this.putRecord(op.path, journalEntry);
     this.markJournalDirty();
     summary.pushed++;
@@ -1948,7 +2213,7 @@ var _SyncEngine = class _SyncEngine {
    * for the journal's delta planning.
    */
   async encryptAndUpload(setup, path, plaintext, clientMtime, version) {
-    var _a2;
+    var _a2, _b;
     const bytes = new Uint8Array(plaintext);
     if (plaintext.byteLength <= CHUNKED_ABOVE_BYTES) {
       const packet = await setup.crypto.encrypt(plaintext, setup.salt, path, version);
@@ -1965,17 +2230,19 @@ var _SyncEngine = class _SyncEngine {
       return { entry: entry2, chunkHashes: null };
     }
     let slices = cdcChunkSlices(bytes);
-    if (slices.length > MAX_STAGING_CHUNKS) {
+    if (slices.length + 1 > MAX_STAGING_CHUNKS) {
       slices = [];
       for (let o = 0; o < bytes.length; o += CHUNK_PLAINTEXT_BYTES) {
         slices.push([o, Math.min(o + CHUNK_PLAINTEXT_BYTES, bytes.length)]);
       }
     }
     const chunkHashes = new Array(slices.length);
+    const chunkHashBytes = new Array(slices.length);
     let manifestInput = new Uint8Array(slices.length * 32);
     for (let i = 0; i < slices.length; i++) {
       const [o, end] = slices[i];
       const h = await sha256Bytes(bytes.subarray(o, end));
+      chunkHashBytes[i] = h;
       chunkHashes[i] = toHex(h);
       manifestInput.set(h, i * 32);
     }
@@ -1983,12 +2250,24 @@ var _SyncEngine = class _SyncEngine {
     const manifestHex = toHex(fileManifest);
     manifestInput = new Uint8Array(0);
     const existingRecord = this.recordFor(path);
+    const totalParts = slices.length + 1;
+    const reuseMap = {};
+    if ((existingRecord == null ? void 0 : existingRecord.baseChunkHashes) && (existingRecord == null ? void 0 : existingRecord.baseCipherHashes) && existingRecord.baseChunkHashes.length === existingRecord.baseCipherHashes.length) {
+      const prevByPlain = /* @__PURE__ */ new Map();
+      for (let j = 0; j < existingRecord.baseChunkHashes.length; j++) {
+        prevByPlain.set(existingRecord.baseChunkHashes[j], existingRecord.baseCipherHashes[j]);
+      }
+      for (let i = 0; i < chunkHashes.length; i++) {
+        const cHash = prevByPlain.get(chunkHashes[i]);
+        if (cHash) reuseMap[String(i + 1)] = cHash;
+      }
+    }
     let uploadId = null;
     let accepted = /* @__PURE__ */ new Set();
     if (((_a2 = existingRecord == null ? void 0 : existingRecord.pendingUpload) == null ? void 0 : _a2.manifest) === manifestHex) {
       try {
         const status = await setup.api.uploadStatus(existingRecord.pendingUpload.uploadId);
-        if (status.chunkCount === slices.length) {
+        if (status.chunkCount === totalParts) {
           uploadId = existingRecord.pendingUpload.uploadId;
           accepted = new Set(status.accepted);
         }
@@ -1996,17 +2275,21 @@ var _SyncEngine = class _SyncEngine {
         uploadId = null;
       }
     }
+    const reusedSet = /* @__PURE__ */ new Set();
     if (!uploadId) {
       const begun = await setup.api.beginUpload({
         path,
         // Declared assembled-size bound: plaintext + per-chunk header/tag
-        // overhead. The server rejects assemblies that would exceed it (or its
-        // own MAX_FILE_BYTES, whichever is smaller).
-        totalBytes: plaintext.byteLength + slices.length * 128,
-        chunkCount: slices.length,
-        fileManifest: manifestHex
+        // overhead + v4 manifest packet overhead.
+        totalBytes: plaintext.byteLength + totalParts * 128 + chunkHashBytes.length * 32 + 256,
+        chunkCount: totalParts,
+        fileManifest: manifestHex,
+        ...Object.keys(reuseMap).length > 0 ? { reuse: reuseMap } : {}
       });
       uploadId = begun.uploadId;
+      for (const idx of (_b = begun.reused) != null ? _b : []) {
+        reusedSet.add(idx);
+      }
       if (existingRecord) {
         existingRecord.pendingUpload = { uploadId, manifest: manifestHex };
         this.putRecord(path, existingRecord);
@@ -2014,27 +2297,52 @@ var _SyncEngine = class _SyncEngine {
         await this.flushJournal(true);
       }
     }
-    let completedChunks = accepted.size;
+    const cipherHashes = new Array(slices.length);
+    let completedChunks = 0;
+    for (let i = 0; i < slices.length; i++) {
+      const partIdx = i + 1;
+      if (reusedSet.has(partIdx)) {
+        cipherHashes[i] = reuseMap[String(partIdx)];
+        completedChunks++;
+      } else if (accepted.has(partIdx)) {
+        completedChunks++;
+      }
+    }
     if (completedChunks > 0) {
       this.emitProgress({ index: completedChunks, count: slices.length });
     }
-    const pendingIndices = [];
+    const pendingParts = [];
+    if (!accepted.has(0)) pendingParts.push(0);
     for (let i = 0; i < slices.length; i++) {
-      if (!accepted.has(i)) pendingIndices.push(i);
+      const partIdx = i + 1;
+      if (!accepted.has(partIdx) && !reusedSet.has(partIdx)) {
+        pendingParts.push(partIdx);
+      }
     }
     const activeUploadId = uploadId;
-    await this.runPool(pendingIndices, CHUNK_UPLOAD_CONCURRENCY, async (i) => {
+    await this.runPool(pendingParts, CHUNK_UPLOAD_CONCURRENCY, async (partIdx) => {
+      if (partIdx === 0) {
+        const manifestPacket = await setup.crypto.encryptManifestV4(
+          chunkHashBytes,
+          setup.salt,
+          path,
+          version,
+          fileManifest
+        );
+        await this.putChunkWithRetry(setup, activeUploadId, 0, manifestPacket);
+        return;
+      }
+      const i = partIdx - 1;
       const [o, end] = slices[i];
       const chunkPlain = bytes.slice(o, end);
-      const packet = await setup.crypto.encryptChunk(
+      const packet = await setup.crypto.encryptChunkV4(
         chunkPlain.buffer,
         setup.salt,
         path,
-        version,
-        i,
-        fileManifest
+        chunkHashBytes[i]
       );
-      await this.putChunkWithRetry(setup, activeUploadId, i, packet);
+      cipherHashes[i] = await sha256Hex(new Uint8Array(packet));
+      await this.putChunkWithRetry(setup, activeUploadId, partIdx, packet);
       completedChunks++;
       this.emitProgress({ index: completedChunks, count: slices.length });
     });
@@ -2046,7 +2354,11 @@ var _SyncEngine = class _SyncEngine {
     if (existingRecord == null ? void 0 : existingRecord.pendingUpload) {
       delete existingRecord.pendingUpload;
     }
-    return { entry, chunkHashes };
+    return {
+      entry,
+      chunkHashes,
+      cipherHashes: cipherHashes.every((h) => typeof h === "string" && h.length === 64) ? cipherHashes : null
+    };
   }
   /** PUT one chunk with bounded retries (network errors) and status-based resume. */
   async putChunkWithRetry(setup, uploadId, n, packet) {
@@ -2177,11 +2489,17 @@ var _SyncEngine = class _SyncEngine {
    * IMP-7: store (or drop) the plaintext chunk hashes of the last upload —
    * the delta-planning baseline. Capped to bound data.json growth.
    */
-  setBaseChunkHashes(entry, chunkHashes) {
+  setBaseChunkHashes(entry, chunkHashes, cipherHashes = null) {
     if (chunkHashes && chunkHashes.length > 0 && chunkHashes.length <= MAX_BASE_CHUNK_HASHES) {
       entry.baseChunkHashes = chunkHashes;
+      if (cipherHashes && cipherHashes.length === chunkHashes.length) {
+        entry.baseCipherHashes = cipherHashes;
+      } else {
+        delete entry.baseCipherHashes;
+      }
     } else {
       delete entry.baseChunkHashes;
+      delete entry.baseCipherHashes;
     }
   }
   /**
@@ -2205,7 +2523,7 @@ var _SyncEngine = class _SyncEngine {
    * failures (network, crypto) propagate — the next cycle retries.
    */
   async tryMarkdownMerge(op, setup, summary, record) {
-    var _a2, _b, _c, _d;
+    var _a2, _b, _c, _d, _e;
     if (!op.local || !op.remote || !(record == null ? void 0 : record.basePlain)) return false;
     if (!this.isMergeCandidate(op.path, record.basePlain.length)) return false;
     const local = this.ctx.app.vault.getAbstractFileByPath(op.local.path);
@@ -2246,7 +2564,7 @@ var _SyncEngine = class _SyncEngine {
       remoteVersion: version
     };
     this.setMergeBase(op.path, journalEntry, mergedBuffer);
-    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes, (_e = uploaded.cipherHashes) != null ? _e : null);
     this.putRecord(op.path, journalEntry);
     this.markJournalDirty();
     summary.merged++;
@@ -2304,7 +2622,7 @@ var _SyncEngine = class _SyncEngine {
   }
   /** IMP-2 "keep mine": overwrite the remote original with the local version. */
   async pushLocalOverRemote(op, setup, summary, record) {
-    var _a2, _b, _c, _d;
+    var _a2, _b, _c, _d, _e;
     const local = this.ctx.app.vault.getAbstractFileByPath(
       (_a2 = op.localPath) != null ? _a2 : op.local ? op.local.path : op.path
     );
@@ -2325,7 +2643,7 @@ var _SyncEngine = class _SyncEngine {
       remoteVersion: version
     };
     this.setMergeBase(op.path, entry, plaintext);
-    this.setBaseChunkHashes(entry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(entry, uploaded.chunkHashes, (_e = uploaded.cipherHashes) != null ? _e : null);
     this.putRecord(op.path, entry);
     this.markJournalDirty();
     summary.pushed++;
@@ -2342,7 +2660,7 @@ var _SyncEngine = class _SyncEngine {
    * With the interactive hook (IMP-2) the user picks the outcome instead.
    */
   async doConflict(op, setup, summary) {
-    var _a2, _b, _c, _d;
+    var _a2, _b, _c, _d, _e;
     if (!op.local) return;
     const local = this.ctx.app.vault.getAbstractFileByPath(op.local.path);
     if (!(local instanceof import_obsidian2.TFile)) return;
@@ -2393,13 +2711,13 @@ var _SyncEngine = class _SyncEngine {
       remoteVersion: version
     };
     this.setMergeBase(conflictPath, conflictEntry, null);
-    this.setBaseChunkHashes(conflictEntry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(conflictEntry, uploaded.chunkHashes, (_d = uploaded.cipherHashes) != null ? _d : null);
     this.putRecord(conflictPath, conflictEntry);
     this.markJournalDirty();
     await this.doPull({ ...op, local: void 0, remoteKey: op.remoteKey }, setup, summary);
     summary.conflicts++;
     this.ctx.notify(
-      `Conflict detected in file: ${(_d = op.localPath) != null ? _d : op.path}
+      `Conflict detected in file: ${(_e = op.localPath) != null ? _e : op.path}
 Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       1e4
     );
@@ -2506,6 +2824,8 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
         for (const path of Object.keys(cfgJournal)) (_f = (_e = this.ctx).setConfigJournalEntry) == null ? void 0 : _f.call(_e, path, null);
       }
       this.lastIndexEtag = "";
+      this.lastSyncCursor = null;
+      this.cachedRemoteFiles = null;
       const remoteAll = this.canonicalizeRemote((_g = index.files) != null ? _g : {});
       const remote = /* @__PURE__ */ new Map();
       for (const [key, entry] of remoteAll) {
@@ -2613,7 +2933,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       const skipped = [];
       let done = 0;
       await this.runPool(paths, 2, async (path) => {
-        var _a3, _b, _c, _d;
+        var _a3, _b, _c, _d, _e;
         try {
           const localPath = (_a3 = this.serverPathToLocal(path)) != null ? _a3 : path;
           const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
@@ -2632,7 +2952,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
             remoteVersion: version
           };
           this.setMergeBase(path, repairEntry, plaintext);
-          this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes);
+          this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes, (_c = uploaded.cipherHashes) != null ? _c : null);
           this.putRecord(path, repairEntry);
           this.markJournalDirty();
           repaired.push(path);
@@ -2640,7 +2960,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
           skipped.push(path);
         } finally {
           done++;
-          (_d = (_c = this.ctx).setProgress) == null ? void 0 : _d.call(_c, { done, total: paths.length, phase: "push", currentPath: path });
+          (_e = (_d = this.ctx).setProgress) == null ? void 0 : _e.call(_d, { done, total: paths.length, phase: "push", currentPath: path });
         }
       });
       await this.flushJournal(true);
@@ -2663,7 +2983,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
    * skipped when the same rotation is rerun.
    */
   async rotatePassword(oldPassword, newPassword) {
-    var _a2, _b, _c;
+    var _a2, _b, _c, _d;
     if (oldPassword === newPassword) {
       throw new Error("The new E2EE password must differ from the current one.");
     }
@@ -2747,7 +3067,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
           remoteVersion: version
         };
         this.setMergeBase(path, rotationEntry, plaintext);
-        this.setBaseChunkHashes(rotationEntry, uploaded.chunkHashes);
+        this.setBaseChunkHashes(rotationEntry, uploaded.chunkHashes, (_d = uploaded.cipherHashes) != null ? _d : null);
         this.putRecord(path, rotationEntry);
         this.markJournalDirty();
         done++;
@@ -2781,6 +3101,8 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       this.passwordOverride = newPassword;
       this.invalidateCrypto();
       this.lastIndexEtag = "";
+      this.lastSyncCursor = null;
+      this.cachedRemoteFiles = null;
       await this.flushJournal(true);
     } finally {
       this.rotating = false;
@@ -5084,6 +5406,11 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
                       new ImportSetupModal(this.app, (raw) => this.importSetupCode(raw)).open();
                     });
                   });
+                  setting.addButton((btn) => {
+                    btn.setButtonText("Setup wizard").onClick(() => {
+                      this.plugin.openOnboardingWizard();
+                    });
+                  });
                 }
               },
               {
@@ -5373,6 +5700,308 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
   }
 };
 
+// src/onboarding.ts
+var import_obsidian4 = require("obsidian");
+function shouldShowFirstRunWizard(settings) {
+  return !settings.onboardingCompleted && !settings.serverUrl.trim() && !settings.apiToken.trim();
+}
+function validateWizardStep1(serverUrl, apiToken) {
+  const trimmedUrl = serverUrl.trim();
+  const trimmedToken = apiToken.trim();
+  if (!trimmedUrl) return "Enter your sync server URL.";
+  const urlProblem = validateServerUrl(trimmedUrl);
+  if (urlProblem) return urlProblem;
+  if (!trimmedToken) return "Enter your API token.";
+  return null;
+}
+function validateWizardStep2(password, confirmPassword) {
+  if (!password) return "Enter an E2EE encryption password.";
+  if (password !== confirmPassword) return "Passwords do not match.";
+  return null;
+}
+var OnboardingWizardModal = class extends import_obsidian4.Modal {
+  constructor(app, initial, onComplete, onSkip) {
+    super(app);
+    this.onComplete = onComplete;
+    this.onSkip = onSkip;
+    this.step = 1;
+    this.isTesting = false;
+    this.connectionStatus = null;
+    this.serverInfo = null;
+    this.passwordStatus = null;
+    this.serverUrl = initial.serverUrl;
+    this.apiToken = initial.apiToken;
+    this.password = initial.encryptionPassword;
+    this.confirmPassword = initial.encryptionPassword;
+    this.rememberPassword = initial.rememberEncryptionPassword;
+  }
+  onOpen() {
+    this.renderStep();
+  }
+  renderStep() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.titleEl.setText(`E2EE Sync setup \u2014 Step ${this.step} of 3`);
+    if (this.step === 1) {
+      this.renderStep1(contentEl);
+    } else if (this.step === 2) {
+      this.renderStep2(contentEl);
+    } else {
+      this.renderStep3(contentEl);
+    }
+  }
+  renderStep1(root) {
+    root.createEl("p", {
+      text: "Connect to your self-hosted sync server. You can paste a setup code from another device or enter the details manually.",
+      cls: "setting-item-description"
+    });
+    let setupCode = "";
+    new import_obsidian4.Setting(root).setName("Setup code (optional)").setDesc("Paste an e2ee-sync-v1:... string copied from another device.").addText((text) => {
+      text.setPlaceholder("e2ee-sync-v1:...").onChange((v) => {
+        setupCode = v;
+      });
+    }).addButton((btn) => {
+      btn.setButtonText("Apply").onClick(() => {
+        try {
+          const profile = decodeConnectionProfile(setupCode);
+          this.serverUrl = profile.serverUrl;
+          this.apiToken = profile.apiToken;
+          this.connectionStatus = null;
+          this.serverInfo = null;
+          new import_obsidian4.Notice("E2EE Sync: setup code applied.", 3e3);
+          this.renderStep();
+        } catch (error) {
+          new import_obsidian4.Notice(`E2EE Sync: ${errorMessage(error)}`, 5e3);
+        }
+      });
+    });
+    new import_obsidian4.Setting(root).setName("Server URL").setDesc("Base URL of your sync server (HTTPS recommended).").addText((text) => {
+      text.setPlaceholder("https://sync.example.com").setValue(this.serverUrl);
+      text.inputEl.setAttribute("autocapitalize", "off");
+      text.inputEl.setAttribute("autocorrect", "off");
+      text.inputEl.spellcheck = false;
+      text.onChange((v) => {
+        this.serverUrl = v.trim();
+        this.connectionStatus = null;
+        this.serverInfo = null;
+      });
+    });
+    const tokenSetting = new import_obsidian4.Setting(root).setName("API token").setDesc("Bearer token configured on your server (AUTH_TOKEN / AUTH_TOKENS / VAULT_TOKENS).");
+    this.addMaskedInput(tokenSetting, "Paste API token", this.apiToken, (v) => {
+      this.apiToken = v.trim();
+      this.connectionStatus = null;
+      this.serverInfo = null;
+    });
+    const testSetting = new import_obsidian4.Setting(root).setName("Verify connection").setDesc("Checks server reachability, authentication, and existing vault state.");
+    testSetting.addButton((btn) => {
+      btn.setButtonText(this.isTesting ? "Testing\u2026" : "Test connection");
+      if (this.isTesting) btn.setDisabled(true);
+      btn.onClick(() => void this.runStep1Test());
+    });
+    if (this.connectionStatus) {
+      root.createEl("p", {
+        text: this.connectionStatus.text,
+        cls: this.connectionStatus.ok ? "e2ee-wizard-status-ok" : "e2ee-wizard-status-err"
+      });
+    }
+    const nav = new import_obsidian4.Setting(root);
+    nav.addButton((btn) => {
+      btn.setButtonText("Skip for now").onClick(() => {
+        void Promise.resolve(this.onSkip()).finally(() => this.close());
+      });
+    });
+    nav.addButton((btn) => {
+      btn.setButtonText("Next \u2192").setCta().onClick(() => {
+        const err = validateWizardStep1(this.serverUrl, this.apiToken);
+        if (err) {
+          new import_obsidian4.Notice(`E2EE Sync: ${err}`, 5e3);
+          return;
+        }
+        this.step = 2;
+        this.renderStep();
+      });
+    });
+  }
+  async runStep1Test() {
+    if (this.isTesting) return;
+    const err = validateWizardStep1(this.serverUrl, this.apiToken);
+    if (err) {
+      this.connectionStatus = { ok: false, text: err };
+      this.renderStep();
+      return;
+    }
+    this.isTesting = true;
+    this.connectionStatus = null;
+    this.renderStep();
+    const started = Date.now();
+    try {
+      const api = new SyncApi(this.serverUrl, this.apiToken);
+      const info = await api.testConnection();
+      const ms = Date.now() - started;
+      this.serverInfo = info;
+      this.connectionStatus = {
+        ok: true,
+        text: `Server online (${ms} ms) \u2014 ${info.fileCount} file(s) on server (vault ${info.vaultId.slice(0, 8)}\u2026).`
+      };
+    } catch (error) {
+      this.serverInfo = null;
+      this.connectionStatus = {
+        ok: false,
+        text: `Connection failed: ${errorMessage(error)}`
+      };
+    } finally {
+      this.isTesting = false;
+      this.renderStep();
+    }
+  }
+  renderStep2(root) {
+    const hasExistingKeys = Boolean(this.serverInfo && this.serverInfo.serverKeyIds.length > 0);
+    root.createEl("p", {
+      text: hasExistingKeys ? "This server already contains encrypted files. Enter the exact E2EE password used on your other devices." : "Choose a strong E2EE password. It encrypts your vault locally and never leaves this device.",
+      cls: "setting-item-description"
+    });
+    const pwSetting = new import_obsidian4.Setting(root).setName("E2EE password");
+    this.addMaskedInput(pwSetting, "Enter encryption password", this.password, (v) => {
+      this.password = v;
+      this.passwordStatus = null;
+    });
+    const confirmSetting = new import_obsidian4.Setting(root).setName("Confirm password");
+    this.addMaskedInput(confirmSetting, "Re-enter encryption password", this.confirmPassword, (v) => {
+      this.confirmPassword = v;
+      this.passwordStatus = null;
+    });
+    new import_obsidian4.Setting(root).setName("Remember password on this device").setDesc("When off, the password is kept in memory only and prompted once per Obsidian session.").addToggle((toggle) => {
+      toggle.setValue(this.rememberPassword).onChange((v) => {
+        this.rememberPassword = v;
+      });
+    });
+    if (hasExistingKeys) {
+      new import_obsidian4.Setting(root).setName("Verify password against server").setDesc("Checks whether this password matches the encrypted files already on the server.").addButton((btn) => {
+        btn.setButtonText("Verify password").onClick(() => void this.verifyStep2Password());
+      });
+    }
+    if (this.passwordStatus) {
+      root.createEl("p", {
+        text: this.passwordStatus.text,
+        cls: this.passwordStatus.ok ? "e2ee-wizard-status-ok" : "e2ee-wizard-status-err"
+      });
+    }
+    const nav = new import_obsidian4.Setting(root);
+    nav.addButton((btn) => {
+      btn.setButtonText("\u2190 Back").onClick(() => {
+        this.step = 1;
+        this.renderStep();
+      });
+    });
+    nav.addButton((btn) => {
+      btn.setButtonText("Next \u2192").setCta().onClick(() => {
+        const err = validateWizardStep2(this.password, this.confirmPassword);
+        if (err) {
+          new import_obsidian4.Notice(`E2EE Sync: ${err}`, 5e3);
+          return;
+        }
+        this.step = 3;
+        this.renderStep();
+      });
+    });
+  }
+  async verifyStep2Password() {
+    const err = validateWizardStep2(this.password, this.confirmPassword);
+    if (err) {
+      this.passwordStatus = { ok: false, text: err };
+      this.renderStep();
+      return;
+    }
+    if (!this.serverInfo) return;
+    try {
+      const salt = await saltFromVaultId(this.serverInfo.vaultId);
+      const km = await deriveKeyMaterial(this.password, salt);
+      const localKeyId = toHex(km.keyId);
+      if (this.serverInfo.serverKeyIds.includes(localKeyId)) {
+        this.passwordStatus = {
+          ok: true,
+          text: `Password verified (key ${localKeyId.slice(0, 8)} matches server).`
+        };
+      } else {
+        const hints = this.serverInfo.serverKeyIds.map((k) => k.slice(0, 8)).join(", ");
+        this.passwordStatus = {
+          ok: false,
+          text: `Password mismatch: local key ${localKeyId.slice(0, 8)}, server ${hints}.`
+        };
+      }
+    } catch (error) {
+      this.passwordStatus = { ok: false, text: errorMessage(error) };
+    }
+    this.renderStep();
+  }
+  renderStep3(root) {
+    root.createEl("p", {
+      text: "Ready to save your configuration and start syncing.",
+      cls: "setting-item-description"
+    });
+    const summary = root.createDiv({ cls: "e2ee-wizard-summary" });
+    summary.createEl("div", { text: `Server: ${this.serverUrl}` });
+    summary.createEl("div", {
+      text: `Password storage: ${this.rememberPassword ? "saved in plugin data" : "session-only (memory)"}`
+    });
+    if (this.serverInfo) {
+      summary.createEl("div", {
+        text: `Remote vault: ${this.serverInfo.fileCount} file(s) on server`
+      });
+    }
+    const finish = (action) => {
+      const result = {
+        serverUrl: this.serverUrl.trim(),
+        apiToken: this.apiToken.trim(),
+        encryptionPassword: this.password,
+        rememberEncryptionPassword: this.rememberPassword,
+        action
+      };
+      void Promise.resolve(this.onComplete(result)).finally(() => this.close());
+    };
+    const actions = new import_obsidian4.Setting(root);
+    actions.addButton((btn) => {
+      btn.setButtonText("\u2190 Back").onClick(() => {
+        this.step = 2;
+        this.renderStep();
+      });
+    });
+    actions.addButton((btn) => {
+      btn.setButtonText("Save only").onClick(() => finish("save-only"));
+    });
+    if (this.serverInfo && this.serverInfo.fileCount > 0) {
+      actions.addButton((btn) => {
+        btn.setButtonText("Restore from server").onClick(() => finish("restore"));
+      });
+    }
+    actions.addButton((btn) => {
+      btn.setButtonText("Save & Sync now").setCta().onClick(() => finish("sync"));
+    });
+  }
+  addMaskedInput(setting, placeholder, value, onChange) {
+    let inputEl = null;
+    setting.addText((text) => {
+      inputEl = text.inputEl;
+      inputEl.type = "password";
+      inputEl.setAttribute("autocapitalize", "off");
+      inputEl.setAttribute("autocorrect", "off");
+      inputEl.setAttribute("autocomplete", "off");
+      inputEl.spellcheck = false;
+      text.setPlaceholder(placeholder).setValue(value);
+      text.onChange(onChange);
+    });
+    setting.addExtraButton((btn) => {
+      btn.setIcon("eye").setTooltip("Show value").onClick(() => {
+        if (!inputEl) return;
+        const hidden = inputEl.type === "password";
+        inputEl.type = hidden ? "text" : "password";
+        btn.setIcon(hidden ? "eye-off" : "eye");
+        btn.setTooltip(hidden ? "Hide value" : "Show value");
+      });
+    });
+  }
+};
+
 // src/types.ts
 var DEFAULT_CONFIG_SYNC = {
   enabled: false,
@@ -5394,7 +6023,8 @@ var DEFAULT_SETTINGS = {
   enableMarkdownAutoMerge: false,
   ignorePatterns: "",
   configSync: DEFAULT_CONFIG_SYNC,
-  wifiOnly: false
+  wifiOnly: false,
+  onboardingCompleted: false
 };
 
 // src/main.ts
@@ -5408,7 +6038,7 @@ function confirmDialog(app, title, body, confirmText) {
         resolve(value);
       }
     };
-    new class extends import_obsidian4.Modal {
+    new class extends import_obsidian5.Modal {
       constructor() {
         super(app);
       }
@@ -5454,7 +6084,7 @@ function createPasswordField(parentEl, placeholder) {
   };
   return input;
 }
-var PasswordPromptModal = class extends import_obsidian4.Modal {
+var PasswordPromptModal = class extends import_obsidian5.Modal {
   constructor(app, onSubmit) {
     super(app);
     this.onSubmit = onSubmit;
@@ -5494,7 +6124,7 @@ var PasswordPromptModal = class extends import_obsidian4.Modal {
     super.onClose();
   }
 };
-var IntegrityReportModal = class extends import_obsidian4.Modal {
+var IntegrityReportModal = class extends import_obsidian5.Modal {
   constructor(app, hashMismatch, decryptFailed, otherFailures, onAction) {
     super(app);
     this.hashMismatch = hashMismatch;
@@ -5528,7 +6158,7 @@ var IntegrityReportModal = class extends import_obsidian4.Modal {
     repair.onclick = () => done(true);
   }
 };
-var ConflictModal = class extends import_obsidian4.Modal {
+var ConflictModal = class extends import_obsidian5.Modal {
   constructor(app, path, info, onSubmit) {
     super(app);
     this.path = path;
@@ -5588,7 +6218,7 @@ var ConflictModal = class extends import_obsidian4.Modal {
     super.onClose();
   }
 };
-var VersionHistoryModal = class extends import_obsidian4.Modal {
+var VersionHistoryModal = class extends import_obsidian5.Modal {
   constructor(app, filePath, versions, onRestore) {
     super(app);
     this.filePath = filePath;
@@ -5631,7 +6261,7 @@ var VersionHistoryModal = class extends import_obsidian4.Modal {
     }
   }
 };
-var ConflictCopiesModal = class extends import_obsidian4.Modal {
+var ConflictCopiesModal = class extends import_obsidian5.Modal {
   constructor(app, items, onDelete) {
     super(app);
     this.items = items;
@@ -5688,7 +6318,7 @@ var ConflictCopiesModal = class extends import_obsidian4.Modal {
     };
   }
 };
-var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
+var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   constructor() {
     super(...arguments);
     this.settings = { ...DEFAULT_SETTINGS };
@@ -5778,7 +6408,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       },
       persist: () => this.saveData({ settings: this.settings, journal: this.journal, configJournal: this.configJournal }),
       setStatus: (status, message) => this.updateStatus(status, message),
-      notify: (message, timeout) => new import_obsidian4.Notice(message, timeout != null ? timeout : 6e3),
+      notify: (message, timeout) => new import_obsidian5.Notice(message, timeout != null ? timeout : 6e3),
       confirmMassDeletion: (deletedCount, localCount) => confirmDialog(
         this.app,
         "E2EE Sync: mass deletion detected",
@@ -5843,9 +6473,14 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       name: "Manage conflict copies",
       callback: () => this.openConflictCopiesManager()
     });
+    this.addCommand({
+      id: "open-setup-wizard",
+      name: "Open setup wizard",
+      callback: () => this.openOnboardingWizard()
+    });
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, abstractFile) => {
-        if (!(abstractFile instanceof import_obsidian4.TFile) && !(abstractFile instanceof import_obsidian4.TFolder)) return;
+        if (!(abstractFile instanceof import_obsidian5.TFile) && !(abstractFile instanceof import_obsidian5.TFolder)) return;
         const cfgPrefix = `${this.app.vault.configDir}/`;
         if (abstractFile.path === this.app.vault.configDir || abstractFile.path.startsWith(cfgPrefix)) return;
         menu.addItem((item) => {
@@ -5853,15 +6488,15 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
             const res = appendIgnorePattern(
               this.settings.ignorePatterns,
               abstractFile.path,
-              abstractFile instanceof import_obsidian4.TFolder
+              abstractFile instanceof import_obsidian5.TFolder
             );
             if (!res.added) {
-              new import_obsidian4.Notice(`E2EE Sync: "${res.pattern}" is already excluded.`, 3500);
+              new import_obsidian5.Notice(`E2EE Sync: "${res.pattern}" is already excluded.`, 3500);
               return;
             }
             this.settings.ignorePatterns = res.next;
             await this.saveSettings();
-            new import_obsidian4.Notice(`E2EE Sync: excluded "${res.pattern}" from sync.`, 4e3);
+            new import_obsidian5.Notice(`E2EE Sync: excluded "${res.pattern}" from sync.`, 4e3);
           });
         });
       })
@@ -5913,11 +6548,11 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
         this.settings.encryptionPassword = "";
       }
       await this.saveSettings();
-      new import_obsidian4.Notice("E2EE Sync: rotation cancelled \u2014 the previous password stays in force.", 8e3);
+      new import_obsidian5.Notice("E2EE Sync: rotation cancelled \u2014 the previous password stays in force.", 8e3);
       return;
     }
     this.updateStatus("syncing", "rotating encryption keys\u2026");
-    this.activeNotice = new import_obsidian4.Notice("E2EE Sync: rotating encryption keys\u2026", 0);
+    this.activeNotice = new import_obsidian5.Notice("E2EE Sync: rotating encryption keys\u2026", 0);
     try {
       await this.engine.rotatePassword(oldPassword, newPassword);
       this.updateStatus("synced");
@@ -5948,7 +6583,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
           resolve(value);
         }
       };
-      new class extends import_obsidian4.Modal {
+      new class extends import_obsidian5.Modal {
         constructor() {
           super(app);
         }
@@ -5985,23 +6620,23 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
   // ------------------------------------------------------------- syncing
   requestManualSync() {
     if (!this.settings.serverUrl || !this.effectiveApiToken) {
-      new import_obsidian4.Notice("E2EE Sync: set the server URL and API token in the plugin settings first.", 6e3);
+      new import_obsidian5.Notice("E2EE Sync: set the server URL and API token in the plugin settings first.", 6e3);
       return;
     }
     if (!this.effectivePassword) {
       if (this.settings.rememberEncryptionPassword) {
-        new import_obsidian4.Notice("E2EE Sync: set your E2EE password in plugin settings first.", 6e3);
+        new import_obsidian5.Notice("E2EE Sync: set your E2EE password in plugin settings first.", 6e3);
       } else {
         this.promptForSessionPassword(true);
       }
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian4.Notice("E2EE Sync: sync already in progress.", 3500);
+      new import_obsidian5.Notice("E2EE Sync: sync already in progress.", 3500);
       return;
     }
     this.lastErrorNotice = "";
-    const notice = new import_obsidian4.Notice("E2EE Sync: syncing\u2026", 0);
+    const notice = new import_obsidian5.Notice("E2EE Sync: syncing\u2026", 0);
     this.activeNotice = notice;
     void this.runManualSyncWithNotice(notice);
   }
@@ -6036,7 +6671,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     const notice = this.activeNotice;
     this.activeNotice = null;
     if (!notice) {
-      new import_obsidian4.Notice(message, durationMs);
+      new import_obsidian5.Notice(message, durationMs);
       return;
     }
     notice.setMessage(message);
@@ -6056,15 +6691,15 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
   async runIntegrityCheck() {
     var _a2;
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
-      new import_obsidian4.Notice("E2EE Sync: configure the plugin before verifying integrity.", 6e3);
+      new import_obsidian5.Notice("E2EE Sync: configure the plugin before verifying integrity.", 6e3);
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
       return;
     }
     this.lastErrorNotice = "";
-    this.activeNotice = new import_obsidian4.Notice("E2EE Sync: verifying vault integrity\u2026", 0);
+    this.activeNotice = new import_obsidian5.Notice("E2EE Sync: verifying vault integrity\u2026", 0);
     this.updateStatus("syncing", "verifying vault integrity\u2026");
     const report = await this.engine.verifyIntegrity();
     if (!report) {
@@ -6093,10 +6728,10 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       async (repair) => {
         if (!repair) return;
         if (this.engine.isBusy) {
-          new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+          new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
           return;
         }
-        this.activeNotice = new import_obsidian4.Notice("E2EE Sync: repairing damaged files\u2026", 0);
+        this.activeNotice = new import_obsidian5.Notice("E2EE Sync: repairing damaged files\u2026", 0);
         this.updateStatus("syncing", "repairing\u2026");
         try {
           const { repaired, skipped } = await this.engine.repairPaths(issues);
@@ -6120,13 +6755,13 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
   promptForSessionPassword(interactive = false) {
     if (this.settings.rememberEncryptionPassword) {
       if (interactive) {
-        new import_obsidian4.Notice("E2EE Sync: password persistence is enabled in settings.", 4e3);
+        new import_obsidian5.Notice("E2EE Sync: password persistence is enabled in settings.", 4e3);
       }
       return;
     }
     if (this.sessionPassword) {
       if (interactive) {
-        new import_obsidian4.Notice("E2EE Sync: session password is already unlocked.", 4e3);
+        new import_obsidian5.Notice("E2EE Sync: session password is already unlocked.", 4e3);
       }
       return;
     }
@@ -6134,13 +6769,13 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
       if (!password) {
         this.updateStatus("error", "E2EE password not entered (session-only mode)");
         if (interactive) {
-          new import_obsidian4.Notice("E2EE Sync: unlock cancelled \u2014 enter password to sync.", 4e3);
+          new import_obsidian5.Notice("E2EE Sync: unlock cancelled \u2014 enter password to sync.", 4e3);
         }
         void this.checkPendingRemoteChangesWhileLocked();
         return;
       }
       this.sessionPassword = password;
-      new import_obsidian4.Notice("E2EE Sync: session unlocked \u2014 starting sync\u2026", 3500);
+      new import_obsidian5.Notice("E2EE Sync: session unlocked \u2014 starting sync\u2026", 3500);
       this.setAutoSync(this.settings.autoSyncMinutes);
       this.engine.requestSync();
     }).open();
@@ -6152,15 +6787,15 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
   async runRestoreFromServer() {
     var _a2;
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
-      new import_obsidian4.Notice("E2EE Sync: configure the plugin before restoring.", 6e3);
+      new import_obsidian5.Notice("E2EE Sync: configure the plugin before restoring.", 6e3);
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
       return;
     }
     this.lastErrorNotice = "";
-    this.activeNotice = new import_obsidian4.Notice("E2EE Sync: fetching server index\u2026", 0);
+    this.activeNotice = new import_obsidian5.Notice("E2EE Sync: fetching server index\u2026", 0);
     this.updateStatus("syncing", "preparing restore\u2026");
     let cancelled = false;
     const result = await this.engine.restoreFromServer(async (liveCount) => {
@@ -6172,7 +6807,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
         "Restore now"
       );
       if (ok) {
-        this.activeNotice = new import_obsidian4.Notice(`E2EE Sync: restoring ${liveCount} file(s)\u2026`, 0);
+        this.activeNotice = new import_obsidian5.Notice(`E2EE Sync: restoring ${liveCount} file(s)\u2026`, 0);
       } else {
         cancelled = true;
       }
@@ -6195,19 +6830,19 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
   /** Fetch archived server snapshots for a note and open the picker modal. */
   async runRestoreNoteVersion(file) {
     if (!this.isConfigured()) {
-      new import_obsidian4.Notice("E2EE Sync: configure Server URL, API token, and E2EE password first.", 6e3);
+      new import_obsidian5.Notice("E2EE Sync: configure Server URL, API token, and E2EE password first.", 6e3);
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian4.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
       return;
     }
-    const notice = new import_obsidian4.Notice(`E2EE Sync: loading version history for ${file.name}\u2026`, 0);
+    const notice = new import_obsidian5.Notice(`E2EE Sync: loading version history for ${file.name}\u2026`, 0);
     try {
       const versions = await this.engine.listRemoteVersions(file.path);
       notice.hide();
       new VersionHistoryModal(this.app, file.path, versions, async (versionId) => {
-        const restoreNotice = new import_obsidian4.Notice(`E2EE Sync: restoring ${file.name}\u2026`, 0);
+        const restoreNotice = new import_obsidian5.Notice(`E2EE Sync: restoring ${file.name}\u2026`, 0);
         try {
           await this.engine.restoreRemoteVersion(file.path, versionId);
           restoreNotice.setMessage(`E2EE Sync: restored "${file.path}".`);
@@ -6235,7 +6870,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
         } catch (e) {
         }
       }
-      new import_obsidian4.Notice(`E2EE Sync: moved ${deleted} conflict copy file(s) to trash.`, 4e3);
+      new import_obsidian5.Notice(`E2EE Sync: moved ${deleted} conflict copy file(s) to trash.`, 4e3);
     }).open();
   }
   /** (Re)install the periodic sync timer; minutes <= 0 disables it. */
@@ -6263,6 +6898,44 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     }
     return allowed;
   }
+  openOnboardingWizard() {
+    new OnboardingWizardModal(
+      this.app,
+      {
+        serverUrl: this.settings.serverUrl,
+        apiToken: this.effectiveApiToken,
+        encryptionPassword: this.effectivePassword,
+        rememberEncryptionPassword: this.settings.rememberEncryptionPassword
+      },
+      async (result) => {
+        this.settings.serverUrl = result.serverUrl;
+        this.settings.apiToken = result.apiToken;
+        this.settings.rememberEncryptionPassword = result.rememberEncryptionPassword;
+        if (result.rememberEncryptionPassword) {
+          this.settings.encryptionPassword = result.encryptionPassword;
+          this.sessionPassword = "";
+        } else {
+          this.settings.encryptionPassword = "";
+          this.sessionPassword = result.encryptionPassword;
+        }
+        this.settings.onboardingCompleted = true;
+        await this.saveSettings();
+        this.setAutoSync(this.settings.autoSyncMinutes);
+        if (result.action === "sync") {
+          this.requestManualSync();
+        } else if (result.action === "restore") {
+          await this.runRestoreFromServer();
+        } else {
+          new import_obsidian5.Notice("E2EE Sync: setup saved.", 3500);
+        }
+      },
+      async () => {
+        this.settings.onboardingCompleted = true;
+        await this.saveSettings();
+        new import_obsidian5.Notice("E2EE Sync: you can open the setup wizard anytime from Settings or the Command Palette.", 4e3);
+      }
+    ).open();
+  }
   isConfigured() {
     const s = this.settings;
     return Boolean(s.serverUrl && this.effectiveApiToken && this.effectivePassword);
@@ -6270,24 +6943,31 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
   onLayoutReady() {
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof import_obsidian4.TFile) this.engine.onLocalCreated(file.path);
+        if (file instanceof import_obsidian5.TFile) this.engine.onLocalCreated(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
-        if (file instanceof import_obsidian4.TFile) this.engine.onLocalModified(file.path);
+        if (file instanceof import_obsidian5.TFile) this.engine.onLocalModified(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file instanceof import_obsidian4.TFile) this.engine.onLocalDeleted(file.path);
+        if (file instanceof import_obsidian5.TFile) this.engine.onLocalDeleted(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof import_obsidian4.TFile) this.engine.onLocalRenamed(oldPath, file.path);
+        if (file instanceof import_obsidian5.TFile) this.engine.onLocalRenamed(oldPath, file.path);
       })
     );
+    if (shouldShowFirstRunWizard(this.settings)) {
+      const timer = window.setTimeout(() => {
+        this.oneShotTimers.delete(timer);
+        this.openOnboardingWizard();
+      }, 800);
+      this.oneShotTimers.add(timer);
+    }
     if (this.settings.serverUrl && this.effectiveApiToken) {
       if (!this.effectivePassword && !this.settings.rememberEncryptionPassword) {
         void this.checkPendingRemoteChangesWhileLocked();
@@ -6359,7 +7039,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     };
     const tooltip = message ? `E2EE Sync: ${message}` : status === "synced" && syncedTime ? `E2EE Sync: last synced at ${syncedTime}` : this.lastErrorSummary && status !== "syncing" ? `E2EE Sync: ${labels[status]} (last error: ${this.lastErrorSummary})` : `E2EE Sync: ${labels[status]}`;
     if (this.ribbonEl) {
-      (0, import_obsidian4.setIcon)(this.ribbonEl, icons[status]);
+      (0, import_obsidian5.setIcon)(this.ribbonEl, icons[status]);
       this.ribbonEl.className = `clickable-icon ribbon-clickable e2ee-ribbon-${status}`;
       this.ribbonEl.setAttribute("aria-label", tooltip);
       this.ribbonEl.setAttribute("title", tooltip);
@@ -6372,7 +7052,7 @@ var E2eeSyncPlugin = class extends import_obsidian4.Plugin {
     }
     if ((status === "error" || status === "offline") && message && !this.activeNotice && message !== this.lastErrorNotice) {
       this.lastErrorNotice = message;
-      new import_obsidian4.Notice(`E2EE Sync: ${message}`, 7e3);
+      new import_obsidian5.Notice(`E2EE Sync: ${message}`, 7e3);
     }
     for (const listener of this.statusListeners) {
       listener(status);
