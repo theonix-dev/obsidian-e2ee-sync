@@ -276,6 +276,27 @@ var SyncApi = class {
     }
     return response.arrayBuffer;
   }
+  /** Fetch the server-side chunk map for delta downloads; returns null on 404. */
+  async getChunkMap(path) {
+    try {
+      const response = await this.request("GET", this.buildUrl("/api/chunk-map", { path }));
+      const data = this.parseJson(response);
+      return Array.isArray(data.parts) && data.parts.length > 0 ? data.parts : null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
+  }
+  /** Download an inclusive byte range `[start, end]` of an encrypted blob. */
+  async downloadRange(path, start, end) {
+    const response = await this.request("GET", this.buildUrl("/api/download", { path }), {
+      headers: { Range: `bytes=${start}-${end}` }
+    });
+    if (!response.arrayBuffer) {
+      throw new ApiError(`Empty range body received for ${path}.`, 0);
+    }
+    return response.arrayBuffer;
+  }
   /** Delete a path server-side; the server keeps a tombstone in its index. */
   async deleteFile(path) {
     const response = await this.request("DELETE", this.buildUrl("/api/delete", { path }));
@@ -908,20 +929,21 @@ async function decryptChunked(blob, keyForSalt, path, fileManifest) {
   }
   return { plaintext: out.buffer, keyId, version, chunkCount: chunks.length };
 }
-async function decryptChunkedV4(bytes, keyForSalt, path, fileManifest) {
-  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V4) {
+async function decryptManifestV4At(bytes, offset, keyForSalt, path, fileManifest) {
+  if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
     throw foreignOrCorrupt(path);
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const hdrKeyId = bytes.slice(1, 1 + KEY_ID_BYTES);
-  const salt = bytes.slice(1 + KEY_ID_BYTES, 1 + KEY_ID_BYTES + SALT_BYTES);
-  const ivOff = 1 + KEY_ID_BYTES + SALT_BYTES;
+  const hdrKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
+  const salt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
+  const ivOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
   const iv = copyBuffer(bytes.slice(ivOff, ivOff + IV_BYTES));
   const verOff = ivOff + IV_BYTES;
   const version = readU64BE(dv, verOff);
   const ctLen = dv.getUint32(verOff + VERSION_BYTES, false);
   const chunkIndex = dv.getUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, false);
-  const ctEnd = V3_HEADER_BYTES + ctLen + 16;
+  const ctStart = offset + V3_HEADER_BYTES;
+  const ctEnd = ctStart + ctLen + 16;
   if (chunkIndex !== CHUNK_INDEX_MANIFEST || ctEnd > bytes.length || !Number.isFinite(version) || version < 1 || version > MAX_VERSION) {
     throw foreignOrCorrupt(path);
   }
@@ -935,7 +957,7 @@ async function decryptChunkedV4(bytes, keyForSalt, path, fileManifest) {
         additionalData: aadV4Manifest(path, hdrKeyId, version, ctLen, fileManifest)
       },
       key,
-      copyBuffer(bytes.subarray(V3_HEADER_BYTES, ctEnd))
+      copyBuffer(bytes.subarray(ctStart, ctEnd))
     );
   } catch (e) {
     throw foreignOrCorrupt(path);
@@ -954,46 +976,63 @@ async function decryptChunkedV4(bytes, keyForSalt, path, fileManifest) {
   if (!bytesEqual(computedManifest, fileManifest)) {
     throw foreignOrCorrupt(path);
   }
-  const keyId = toHex(hdrKeyId);
-  const chunks = [];
-  let offset = ctEnd;
+  const plainHashes = [];
   for (let i = 0; i < chunkCount; i++) {
-    if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
-      throw foreignOrCorrupt(path);
-    }
-    const cKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
-    if (toHex(cKeyId) !== keyId) throw foreignOrCorrupt(path);
-    const cSalt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
-    const cIvOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
-    const cIv = copyBuffer(bytes.slice(cIvOff, cIvOff + IV_BYTES));
-    const cVerOff = cIvOff + IV_BYTES;
-    const cCtLen = dv.getUint32(cVerOff + VERSION_BYTES, false);
-    const cIdx = dv.getUint32(cVerOff + VERSION_BYTES + CT_LEN_BYTES, false);
-    const cStart = offset + V3_HEADER_BYTES;
-    const cEnd = cStart + cCtLen + 16;
-    if (cIdx === CHUNK_INDEX_MANIFEST || cEnd > bytes.length) throw foreignOrCorrupt(path);
-    const expectedPlainHash = hashConcat.subarray(i * MANIFEST_BYTES, (i + 1) * MANIFEST_BYTES);
-    const cKey = await keyForSalt(cSalt);
-    let pt;
-    try {
-      pt = await subtle().decrypt(
-        {
-          name: "AES-GCM",
-          iv: cIv,
-          additionalData: aadV4Chunk(path, cKeyId, cCtLen, expectedPlainHash)
-        },
-        cKey,
-        copyBuffer(bytes.subarray(cStart, cEnd))
-      );
-    } catch (e) {
-      throw foreignOrCorrupt(path);
-    }
-    const actualPlainHash = new Uint8Array(await subtle().digest("SHA-256", pt));
-    if (!bytesEqual(actualPlainHash, expectedPlainHash)) {
-      throw foreignOrCorrupt(path);
-    }
-    chunks.push(pt);
-    offset = cEnd;
+    plainHashes.push(hashConcat.slice(i * MANIFEST_BYTES, (i + 1) * MANIFEST_BYTES));
+  }
+  return {
+    keyId: toHex(hdrKeyId),
+    version,
+    chunkCount,
+    plainHashes,
+    bytesConsumed: ctEnd - offset
+  };
+}
+async function decryptChunkV4At(bytes, offset, keyForSalt, path, expectedPlainHash, expectedKeyId) {
+  if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
+    throw foreignOrCorrupt(path);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const cKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
+  if (expectedKeyId && toHex(cKeyId) !== expectedKeyId) throw foreignOrCorrupt(path);
+  const cSalt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
+  const cIvOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
+  const cIv = copyBuffer(bytes.slice(cIvOff, cIvOff + IV_BYTES));
+  const cVerOff = cIvOff + IV_BYTES;
+  const cCtLen = dv.getUint32(cVerOff + VERSION_BYTES, false);
+  const cIdx = dv.getUint32(cVerOff + VERSION_BYTES + CT_LEN_BYTES, false);
+  const cStart = offset + V3_HEADER_BYTES;
+  const cEnd = cStart + cCtLen + 16;
+  if (cIdx === CHUNK_INDEX_MANIFEST || cEnd > bytes.length) throw foreignOrCorrupt(path);
+  const cKey = await keyForSalt(cSalt);
+  let pt;
+  try {
+    pt = await subtle().decrypt(
+      {
+        name: "AES-GCM",
+        iv: cIv,
+        additionalData: aadV4Chunk(path, cKeyId, cCtLen, expectedPlainHash)
+      },
+      cKey,
+      copyBuffer(bytes.subarray(cStart, cEnd))
+    );
+  } catch (e) {
+    throw foreignOrCorrupt(path);
+  }
+  const actualPlainHash = new Uint8Array(await subtle().digest("SHA-256", pt));
+  if (!bytesEqual(actualPlainHash, expectedPlainHash)) {
+    throw foreignOrCorrupt(path);
+  }
+  return { plaintext: pt, bytesConsumed: cEnd - offset };
+}
+async function decryptChunkedV4(bytes, keyForSalt, path, fileManifest) {
+  const mf = await decryptManifestV4At(bytes, 0, keyForSalt, path, fileManifest);
+  const chunks = [];
+  let offset = mf.bytesConsumed;
+  for (let i = 0; i < mf.chunkCount; i++) {
+    const res = await decryptChunkV4At(bytes, offset, keyForSalt, path, mf.plainHashes[i], mf.keyId);
+    chunks.push(res.plaintext);
+    offset += res.bytesConsumed;
   }
   if (offset !== bytes.length) throw foreignOrCorrupt(path);
   const total = chunks.reduce((n, c) => n + c.byteLength, 0);
@@ -1003,7 +1042,7 @@ async function decryptChunkedV4(bytes, keyForSalt, path, fileManifest) {
     out.set(new Uint8Array(c), o);
     o += c.byteLength;
   }
-  return { plaintext: out.buffer, keyId, version, chunkCount };
+  return { plaintext: out.buffer, keyId: mf.keyId, version: mf.version, chunkCount: mf.chunkCount };
 }
 var CryptoManager = class {
   constructor(password, expectedSalt = null) {
@@ -1047,6 +1086,18 @@ var CryptoManager = class {
   }
   async decryptChunked(blob, path, fileManifest) {
     return decryptChunked(blob, (salt) => this.keyForSalt(salt), path, fileManifest);
+  }
+  async decryptManifestV4(packet, path, fileManifest) {
+    const bytes = new Uint8Array(packet);
+    const res = await decryptManifestV4At(bytes, 0, (salt) => this.keyForSalt(salt), path, fileManifest);
+    if (res.bytesConsumed !== bytes.length) throw foreignOrCorrupt(path);
+    return res;
+  }
+  async decryptChunkV4(packet, path, expectedPlainHash, expectedKeyId) {
+    const bytes = new Uint8Array(packet);
+    const res = await decryptChunkV4At(bytes, 0, (salt) => this.keyForSalt(salt), path, expectedPlainHash, expectedKeyId);
+    if (res.bytesConsumed !== bytes.length) throw foreignOrCorrupt(path);
+    return res.plaintext;
   }
 };
 
@@ -2397,63 +2448,77 @@ var _SyncEngine = class _SyncEngine {
   }
   /** Download, decrypt and write one remote file; then update its journal. */
   async doPull(op, setup, summary) {
-    var _a2, _b, _c, _d, _e, _f, _g, _h;
+    var _a2, _b, _c, _d, _e, _f, _g, _h, _i;
     const remote = op.remote;
     if (!remote) throw new Error("Pull planned without remote metadata.");
-    let packet;
-    try {
-      packet = await setup.api.download((_a2 = op.remoteKey) != null ? _a2 : op.path);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        this.putRecord(op.path, null);
-        this.markJournalDirty();
-        return;
-      }
-      throw error;
-    }
-    const actualHash = await sha256Hex(new Uint8Array(packet));
-    if (actualHash !== remote.hash) {
-      throw new Error(
-        `Integrity check failed: downloaded bytes do not match the server index (rollback or corruption) \u2014 refusing to overwrite ${op.path}.`
-      );
-    }
     const record = this.recordFor(op.path);
     const manifest = remote.manifest && remote.manifest.length === 64 ? remote.manifest : null;
-    if (record && ((_b = remote.ver) != null ? _b : 0) > 0 && ((_c = remote.ver) != null ? _c : 0) < record.remoteVersion) {
+    if (record && ((_a2 = remote.ver) != null ? _a2 : 0) > 0 && ((_b = remote.ver) != null ? _b : 0) < record.remoteVersion) {
       throw new Error(
         `Rollback detected: server reports version ${remote.ver} for ${op.path}, but this device already synced version ${record.remoteVersion} \u2014 refusing the pull.`
       );
     }
-    let plaintext;
-    let packetVersion;
-    if (manifest) {
-      const manifestBytes = hexToBytes(manifest);
-      const peek = peekV3(new Uint8Array(packet));
-      if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
-        throw new CryptoError(
-          `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}\u2026). If the password was changed on another device, update it in the plugin settings.`
+    let plaintext = null;
+    let packetVersion = 0;
+    let deltaChunkHashes = null;
+    let deltaCipherHashes = null;
+    const localCandidate = op.local ? this.ctx.app.vault.getAbstractFileByPath(op.local.path) : this.ctx.app.vault.getAbstractFileByPath((_c = op.localPath) != null ? _c : op.path);
+    if (manifest && localCandidate instanceof import_obsidian3.TFile) {
+      const delta = await this.tryDeltaPull(op, remote, manifest, localCandidate, record, setup);
+      if (delta) {
+        plaintext = delta.plaintext;
+        packetVersion = delta.packetVersion;
+        deltaChunkHashes = delta.chunkHashes;
+        deltaCipherHashes = delta.cipherHashes;
+      }
+    }
+    if (plaintext === null) {
+      let packet;
+      try {
+        packet = await setup.api.download((_d = op.remoteKey) != null ? _d : op.path);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
+          this.putRecord(op.path, null);
+          this.markJournalDirty();
+          return;
+        }
+        throw error;
+      }
+      const actualHash = await sha256Hex(new Uint8Array(packet));
+      if (actualHash !== remote.hash) {
+        throw new Error(
+          `Integrity check failed: downloaded bytes do not match the server index (rollback or corruption) \u2014 refusing to overwrite ${op.path}.`
         );
       }
-      const res = await setup.crypto.decryptChunked(packet, op.path, manifestBytes);
-      plaintext = res.plaintext;
-      packetVersion = res.version;
-    } else {
-      const peek = peekV3(new Uint8Array(packet));
-      if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
-        throw new CryptoError(
-          `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}\u2026). If the password was changed on another device, update it in the plugin settings.`
-        );
+      if (manifest) {
+        const manifestBytes = hexToBytes(manifest);
+        const peek = peekV3(new Uint8Array(packet));
+        if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
+          throw new CryptoError(
+            `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}\u2026). If the password was changed on another device, update it in the plugin settings.`
+          );
+        }
+        const res = await setup.crypto.decryptChunked(packet, op.path, manifestBytes);
+        plaintext = res.plaintext;
+        packetVersion = res.version;
+      } else {
+        const peek = peekV3(new Uint8Array(packet));
+        if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
+          throw new CryptoError(
+            `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}\u2026). If the password was changed on another device, update it in the plugin settings.`
+          );
+        }
+        const res = await setup.crypto.decrypt(packet, op.path);
+        plaintext = res.plaintext;
+        packetVersion = (_e = res.version) != null ? _e : 0;
       }
-      const res = await setup.crypto.decrypt(packet, op.path);
-      plaintext = res.plaintext;
-      packetVersion = (_d = res.version) != null ? _d : 0;
     }
     const refusal = record ? rollbackReason(record.remoteVersion, packetVersion) : null;
     if (refusal) throw new Error(`${refusal} (${op.path})`);
-    const localTarget = (_e = op.localPath) != null ? _e : op.path;
-    const caseVariant = findCaseVariant(localTarget, (_g = (_f = this.planLocals) == null ? void 0 : _f.keys()) != null ? _g : []);
+    const localTarget = (_f = op.localPath) != null ? _f : op.path;
+    const caseVariant = findCaseVariant(localTarget, (_h = (_g = this.planLocals) == null ? void 0 : _g.keys()) != null ? _h : []);
     const targetLocal = caseVariant ? this.uniqueConflictPath(localTarget, "_remote-case_") : localTarget;
-    const targetPath = op.config ? (_h = this.localPathToServer(targetLocal)) != null ? _h : op.path : targetLocal;
+    const targetPath = op.config ? (_i = this.localPathToServer(targetLocal)) != null ? _i : op.path : targetLocal;
     if (caseVariant) {
       this.ctx.notify(
         `Case collision: "${localTarget}" and "${caseVariant}" differ only by letter case \u2014 the downloaded copy was saved as "${targetLocal}".`,
@@ -2486,10 +2551,94 @@ var _SyncEngine = class _SyncEngine {
       remoteVersion: packetVersion
     };
     this.setMergeBase(targetPath, journalEntry, plaintext);
+    if (deltaChunkHashes) {
+      this.setBaseChunkHashes(journalEntry, deltaChunkHashes, deltaCipherHashes);
+    }
     this.putRecord(targetPath, journalEntry);
     if (caseVariant) this.putRecord(op.path, null);
     this.markJournalDirty();
     summary.pulled++;
+  }
+  /**
+   * Attempt a v4 delta download using `/api/chunk-map` + `Range` requests,
+   * reusing unchanged local CDC chunks from disk. Returns null if the server
+   * or blob does not support v4 delta downloads (caller falls back to full GET).
+   */
+  async tryDeltaPull(op, remote, manifestHex, localFile, record, setup) {
+    var _a2;
+    if (typeof setup.api.getChunkMap !== "function" || typeof setup.api.downloadRange !== "function" || typeof setup.crypto.decryptManifestV4 !== "function" || typeof setup.crypto.decryptChunkV4 !== "function") {
+      return null;
+    }
+    const remoteKey = (_a2 = op.remoteKey) != null ? _a2 : op.path;
+    const parts = await setup.api.getChunkMap(remoteKey);
+    if (!parts || parts.length < 2) return null;
+    const p0Meta = parts[0];
+    const p0Buf = await setup.api.downloadRange(remoteKey, p0Meta.offset, p0Meta.offset + p0Meta.length - 1);
+    if (await sha256Hex(new Uint8Array(p0Buf)) !== p0Meta.hash) {
+      throw new Error(`Integrity check failed for ${op.path} manifest chunk.`);
+    }
+    const p0Bytes = new Uint8Array(p0Buf);
+    if (p0Bytes[0] !== 4) return null;
+    const peek = peekV3(p0Bytes);
+    if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
+      throw new CryptoError(
+        `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}\u2026). If the password was changed on another device, update it in the plugin settings.`
+      );
+    }
+    const mf = await setup.crypto.decryptManifestV4(p0Buf, op.path, hexToBytes(manifestHex));
+    if (parts.length !== mf.chunkCount + 1) return null;
+    const refusal = record ? rollbackReason(record.remoteVersion, mf.version) : null;
+    if (refusal) throw new Error(`${refusal} (${op.path})`);
+    const localBytes = new Uint8Array(await this.ctx.app.vault.readBinary(localFile));
+    const localSlices = cdcChunkSlices(localBytes);
+    const localByHash = /* @__PURE__ */ new Map();
+    for (const [o, end] of localSlices) {
+      const slice = localBytes.subarray(o, end);
+      const h = await sha256Hex(slice);
+      if (!localByHash.has(h)) localByHash.set(h, slice);
+    }
+    const assembledChunks = new Array(mf.chunkCount);
+    const chunkHashes = new Array(mf.chunkCount);
+    let totalBytes = 0;
+    const missingIndices = [];
+    for (let i = 0; i < mf.chunkCount; i++) {
+      const plainHex = toHex(mf.plainHashes[i]);
+      chunkHashes[i] = plainHex;
+      const localSlice = localByHash.get(plainHex);
+      if (localSlice) {
+        assembledChunks[i] = localSlice;
+        totalBytes += localSlice.byteLength;
+      } else {
+        missingIndices.push(i);
+      }
+    }
+    await this.runPool(missingIndices, CHUNK_UPLOAD_CONCURRENCY, async (i) => {
+      const partMeta = parts[i + 1];
+      const partBuf = await setup.api.downloadRange(
+        remoteKey,
+        partMeta.offset,
+        partMeta.offset + partMeta.length - 1
+      );
+      if (await sha256Hex(new Uint8Array(partBuf)) !== partMeta.hash) {
+        throw new Error(`Integrity check failed for ${op.path} chunk ${i}.`);
+      }
+      const pt = await setup.crypto.decryptChunkV4(partBuf, op.path, mf.plainHashes[i], mf.keyId);
+      const bytes = new Uint8Array(pt);
+      assembledChunks[i] = bytes;
+      totalBytes += bytes.byteLength;
+    });
+    const out = new Uint8Array(totalBytes);
+    let outOff = 0;
+    for (const c of assembledChunks) {
+      out.set(c, outOff);
+      outOff += c.byteLength;
+    }
+    return {
+      plaintext: out.buffer,
+      packetVersion: mf.version,
+      chunkHashes,
+      cipherHashes: parts.slice(1).map((p) => p.hash)
+    };
   }
   // ------------------------------------------------- Markdown merge (IMP-1)
   /** Is the opt-in three-way Markdown merge active for this cycle? */

@@ -1111,30 +1111,6 @@ export class SyncEngine {
     const remote = op.remote;
     if (!remote) throw new Error('Pull planned without remote metadata.');
 
-    let packet: ArrayBuffer;
-    try {
-      packet = await setup.api.download(op.remoteKey ?? op.path);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        // Deleted on another device between index and download — accept it.
-        this.putRecord(op.path, null);
-        this.markJournalDirty();
-        return;
-      }
-      throw error;
-    }
-
-    // The index hash is the only server-issued claim we can independently
-    // check: reject rollback/replay and disk-vs-index divergence loudly,
-    // before decryption or any local write.
-    const actualHash = await sha256Hex(new Uint8Array(packet));
-    if (actualHash !== remote.hash) {
-      throw new Error(
-        `Integrity check failed: downloaded bytes do not match the server index ` +
-          `(rollback or corruption) — refusing to overwrite ${op.path}.`,
-      );
-    }
-
     const record = this.recordFor(op.path);
     const manifest = remote.manifest && remote.manifest.length === 64 ? remote.manifest : null;
 
@@ -1147,31 +1123,75 @@ export class SyncEngine {
       );
     }
 
-    let plaintext: ArrayBuffer;
-    let packetVersion: number;
-    if (manifest) {
-      const manifestBytes = hexToBytes(manifest);
-      const peek = peekV3(new Uint8Array(packet));
-      if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
-        throw new CryptoError(
-          `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}…). ` +
-            'If the password was changed on another device, update it in the plugin settings.',
+    let plaintext: ArrayBuffer | null = null;
+    let packetVersion = 0;
+    let deltaChunkHashes: string[] | null = null;
+    let deltaCipherHashes: string[] | null = null;
+
+    // Delta download (BK-6 paired): when a local copy exists and the server
+    // exposes a v4 chunk map + Range download, fetch only changed chunks.
+    const localCandidate = op.local
+      ? this.ctx.app.vault.getAbstractFileByPath(op.local.path)
+      : this.ctx.app.vault.getAbstractFileByPath(op.localPath ?? op.path);
+    if (manifest && localCandidate instanceof TFile) {
+      const delta = await this.tryDeltaPull(op, remote, manifest, localCandidate, record, setup);
+      if (delta) {
+        plaintext = delta.plaintext;
+        packetVersion = delta.packetVersion;
+        deltaChunkHashes = delta.chunkHashes;
+        deltaCipherHashes = delta.cipherHashes;
+      }
+    }
+
+    if (plaintext === null) {
+      let packet: ArrayBuffer;
+      try {
+        packet = await setup.api.download(op.remoteKey ?? op.path);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
+          // Deleted on another device between index and download — accept it.
+          this.putRecord(op.path, null);
+          this.markJournalDirty();
+          return;
+        }
+        throw error;
+      }
+
+      // The index hash is the only server-issued claim we can independently
+      // check: reject rollback/replay and disk-vs-index divergence loudly,
+      // before decryption or any local write.
+      const actualHash = await sha256Hex(new Uint8Array(packet));
+      if (actualHash !== remote.hash) {
+        throw new Error(
+          `Integrity check failed: downloaded bytes do not match the server index ` +
+            `(rollback or corruption) — refusing to overwrite ${op.path}.`,
         );
       }
-      const res = await setup.crypto.decryptChunked(packet, op.path, manifestBytes);
-      plaintext = res.plaintext;
-      packetVersion = res.version;
-    } else {
-      const peek = peekV3(new Uint8Array(packet));
-      if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
-        throw new CryptoError(
-          `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}…). ` +
-            'If the password was changed on another device, update it in the plugin settings.',
-        );
+
+      if (manifest) {
+        const manifestBytes = hexToBytes(manifest);
+        const peek = peekV3(new Uint8Array(packet));
+        if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
+          throw new CryptoError(
+            `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}…). ` +
+              'If the password was changed on another device, update it in the plugin settings.',
+          );
+        }
+        const res = await setup.crypto.decryptChunked(packet, op.path, manifestBytes);
+        plaintext = res.plaintext;
+        packetVersion = res.version;
+      } else {
+        const peek = peekV3(new Uint8Array(packet));
+        if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
+          throw new CryptoError(
+            `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}…). ` +
+              'If the password was changed on another device, update it in the plugin settings.',
+          );
+        }
+        const res = await setup.crypto.decrypt(packet, op.path); // CryptoError on wrong password
+        plaintext = res.plaintext;
+        packetVersion = res.version ?? 0;
       }
-      const res = await setup.crypto.decrypt(packet, op.path); // CryptoError on wrong password
-      plaintext = res.plaintext;
-      packetVersion = res.version ?? 0;
     }
 
     // PROB-2: the authenticated version counter must never move backwards.
@@ -1228,12 +1248,126 @@ export class SyncEngine {
       remoteMtime: remote.mtime,
       remoteVersion: packetVersion,
     };
-    // The pulled copy is the next merge base (IMP-1).
+    // The pulled copy is the next merge base (IMP-1) + delta baseline if pulled via chunk-map.
     this.setMergeBase(targetPath, journalEntry, plaintext);
+    if (deltaChunkHashes) {
+      this.setBaseChunkHashes(journalEntry, deltaChunkHashes, deltaCipherHashes);
+    }
     this.putRecord(targetPath, journalEntry);
     if (caseVariant) this.putRecord(op.path, null);
     this.markJournalDirty();
     summary.pulled++;
+  }
+
+  /**
+   * Attempt a v4 delta download using `/api/chunk-map` + `Range` requests,
+   * reusing unchanged local CDC chunks from disk. Returns null if the server
+   * or blob does not support v4 delta downloads (caller falls back to full GET).
+   */
+  private async tryDeltaPull(
+    op: PlannedOp,
+    remote: RemoteFileInfo,
+    manifestHex: string,
+    localFile: TFile,
+    record: SyncRecord | undefined,
+    setup: SyncSetup,
+  ): Promise<{
+    plaintext: ArrayBuffer;
+    packetVersion: number;
+    chunkHashes: string[];
+    cipherHashes: string[];
+  } | null> {
+    if (
+      typeof (setup.api as { getChunkMap?: unknown }).getChunkMap !== 'function' ||
+      typeof (setup.api as { downloadRange?: unknown }).downloadRange !== 'function' ||
+      typeof (setup.crypto as { decryptManifestV4?: unknown }).decryptManifestV4 !== 'function' ||
+      typeof (setup.crypto as { decryptChunkV4?: unknown }).decryptChunkV4 !== 'function'
+    ) {
+      return null;
+    }
+
+    const remoteKey = op.remoteKey ?? op.path;
+    const parts = await setup.api.getChunkMap(remoteKey);
+    if (!parts || parts.length < 2) return null;
+
+    const p0Meta = parts[0];
+    const p0Buf = await setup.api.downloadRange(remoteKey, p0Meta.offset, p0Meta.offset + p0Meta.length - 1);
+    if ((await sha256Hex(new Uint8Array(p0Buf))) !== p0Meta.hash) {
+      throw new Error(`Integrity check failed for ${op.path} manifest chunk.`);
+    }
+    const p0Bytes = new Uint8Array(p0Buf);
+    if (p0Bytes[0] !== 0x04) return null; // legacy v3 chunked blob
+    const peek = peekV3(p0Bytes);
+    if (peek && peek.keyId && peek.keyId !== setup.keyIdHex) {
+      throw new CryptoError(
+        `${op.path} was encrypted with a different E2EE password (key ${peek.keyId.slice(0, 8)}…). ` +
+          'If the password was changed on another device, update it in the plugin settings.',
+      );
+    }
+
+    const mf = await setup.crypto.decryptManifestV4(p0Buf, op.path, hexToBytes(manifestHex));
+    if (parts.length !== mf.chunkCount + 1) return null;
+
+    const refusal = record ? rollbackReason(record.remoteVersion, mf.version) : null;
+    if (refusal) throw new Error(`${refusal} (${op.path})`);
+
+    // Index existing local CDC chunks by plaintext SHA-256.
+    const localBytes = new Uint8Array(await this.ctx.app.vault.readBinary(localFile));
+    const localSlices = cdcChunkSlices(localBytes);
+    const localByHash = new Map<string, Uint8Array>();
+    for (const [o, end] of localSlices) {
+      const slice = localBytes.subarray(o, end);
+      const h = await sha256Hex(slice);
+      if (!localByHash.has(h)) localByHash.set(h, slice);
+    }
+
+    const assembledChunks: Uint8Array[] = new Array(mf.chunkCount);
+    const chunkHashes: string[] = new Array(mf.chunkCount);
+    let totalBytes = 0;
+
+    // Fetch missing/changed chunks in parallel via bounded pool.
+    const missingIndices: number[] = [];
+    for (let i = 0; i < mf.chunkCount; i++) {
+      const plainHex = toHex(mf.plainHashes[i]);
+      chunkHashes[i] = plainHex;
+      const localSlice = localByHash.get(plainHex);
+      if (localSlice) {
+        assembledChunks[i] = localSlice;
+        totalBytes += localSlice.byteLength;
+      } else {
+        missingIndices.push(i);
+      }
+    }
+
+    await this.runPool(missingIndices, CHUNK_UPLOAD_CONCURRENCY, async (i) => {
+      const partMeta = parts[i + 1];
+      const partBuf = await setup.api.downloadRange(
+        remoteKey,
+        partMeta.offset,
+        partMeta.offset + partMeta.length - 1,
+      );
+      if ((await sha256Hex(new Uint8Array(partBuf))) !== partMeta.hash) {
+        throw new Error(`Integrity check failed for ${op.path} chunk ${i}.`);
+      }
+      const pt = await setup.crypto.decryptChunkV4(partBuf, op.path, mf.plainHashes[i], mf.keyId);
+      const bytes = new Uint8Array(pt);
+      assembledChunks[i] = bytes;
+      totalBytes += bytes.byteLength;
+    });
+
+    const out = new Uint8Array(totalBytes);
+    let outOff = 0;
+    for (const c of assembledChunks) {
+      out.set(c, outOff);
+      outOff += c.byteLength;
+    }
+
+    return {
+      plaintext: out.buffer as ArrayBuffer,
+      packetVersion: mf.version,
+      chunkHashes,
+      cipherHashes: parts.slice(1).map((p) => p.hash),
+    };
   }
 
   // ------------------------------------------------- Markdown merge (IMP-1)

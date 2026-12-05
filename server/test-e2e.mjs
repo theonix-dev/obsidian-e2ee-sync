@@ -1257,6 +1257,19 @@ async function run() {
         ok(commit2.ok, 'commit after chunk reuse succeeds');
         const dlChunked = Buffer.from(await (await mvApi(tokWork, 'GET', '/api/download?path=chunked.bin')).arrayBuffer());
         ok(dlChunked.equals(Buffer.concat([partA, partB2])), 'reassembled blob equals reused partA + new partB2');
+
+        console.log('\n[18] chunk-map & Range download (delta pull)');
+        const cmRes = await mvApi(tokWork, 'GET', '/api/chunk-map?path=chunked.bin');
+        ok(cmRes.ok, 'GET /api/chunk-map returns 200');
+        const cmJson = await cmRes.json();
+        ok(Array.isArray(cmJson.parts) && cmJson.parts.length === 2, 'chunk-map lists both parts');
+        const p1 = cmJson.parts[1];
+        const rangeRes = await mvApi(tokWork, 'GET', '/api/download?path=chunked.bin', {
+          headers: { Range: `bytes=${p1.offset}-${p1.offset + p1.length - 1}` },
+        });
+        ok(rangeRes.status === 206, 'Range download responds 206 Partial Content');
+        const rangeBytes = Buffer.from(await rangeRes.arrayBuffer());
+        ok(rangeBytes.equals(partB2), 'Range download returns exact bytes of part 1');
       } finally {
         mvChild.kill('SIGKILL');
         fs.rmSync(mvDir, { recursive: true, force: true });

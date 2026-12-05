@@ -46,6 +46,12 @@ export interface IndexResult {
   notModified: boolean;
 }
 
+export interface ChunkMapPart {
+  offset: number;
+  length: number;
+  hash: string;
+}
+
 export interface RemoteVersionInfo {
   id: string;
   path: string;
@@ -344,6 +350,29 @@ export class SyncApi {
     const response = await this.request('GET', this.buildUrl('/api/download', { path }));
     if (!response.arrayBuffer) {
       throw new ApiError(`Empty body received for ${path}.`, 0);
+    }
+    return response.arrayBuffer;
+  }
+
+  /** Fetch the server-side chunk map for delta downloads; returns null on 404. */
+  async getChunkMap(path: string): Promise<ChunkMapPart[] | null> {
+    try {
+      const response = await this.request('GET', this.buildUrl('/api/chunk-map', { path }));
+      const data = this.parseJson<{ parts?: ChunkMapPart[] }>(response);
+      return Array.isArray(data.parts) && data.parts.length > 0 ? data.parts : null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /** Download an inclusive byte range `[start, end]` of an encrypted blob. */
+  async downloadRange(path: string, start: number, end: number): Promise<ArrayBuffer> {
+    const response = await this.request('GET', this.buildUrl('/api/download', { path }), {
+      headers: { Range: `bytes=${start}-${end}` },
+    });
+    if (!response.arrayBuffer) {
+      throw new ApiError(`Empty range body received for ${path}.`, 0);
     }
     return response.arrayBuffer;
   }

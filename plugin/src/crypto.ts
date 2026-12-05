@@ -729,26 +729,36 @@ export async function decryptChunked(
   return { plaintext: out.buffer as ArrayBuffer, keyId, version, chunkCount: chunks.length };
 }
 
-/** BK-6: decrypt a v4 chunked blob (manifest packet followed by K reusable data chunks). */
-async function decryptChunkedV4(
+export interface DecryptedManifestV4 {
+  keyId: string;
+  version: number;
+  chunkCount: number;
+  plainHashes: Uint8Array[];
+  bytesConsumed: number;
+}
+
+/** Decrypt and verify a v4 manifest packet at `offset`. */
+async function decryptManifestV4At(
   bytes: Uint8Array,
+  offset: number,
   keyForSalt: (salt: Uint8Array) => Promise<CryptoKey>,
   path: string,
   fileManifest: Uint8Array,
-): Promise<DecryptedChunked> {
-  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V4) {
+): Promise<DecryptedManifestV4> {
+  if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
     throw foreignOrCorrupt(path);
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const hdrKeyId = bytes.slice(1, 1 + KEY_ID_BYTES);
-  const salt = bytes.slice(1 + KEY_ID_BYTES, 1 + KEY_ID_BYTES + SALT_BYTES);
-  const ivOff = 1 + KEY_ID_BYTES + SALT_BYTES;
+  const hdrKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
+  const salt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
+  const ivOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
   const iv = copyBuffer(bytes.slice(ivOff, ivOff + IV_BYTES));
   const verOff = ivOff + IV_BYTES;
   const version = readU64BE(dv, verOff);
   const ctLen = dv.getUint32(verOff + VERSION_BYTES, false);
   const chunkIndex = dv.getUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, false);
-  const ctEnd = V3_HEADER_BYTES + ctLen + 16;
+  const ctStart = offset + V3_HEADER_BYTES;
+  const ctEnd = ctStart + ctLen + 16;
   if (
     chunkIndex !== CHUNK_INDEX_MANIFEST ||
     ctEnd > bytes.length ||
@@ -769,7 +779,7 @@ async function decryptChunkedV4(
         additionalData: aadV4Manifest(path, hdrKeyId, version, ctLen, fileManifest),
       },
       key,
-      copyBuffer(bytes.subarray(V3_HEADER_BYTES, ctEnd)),
+      copyBuffer(bytes.subarray(ctStart, ctEnd)),
     );
   } catch {
     throw foreignOrCorrupt(path);
@@ -796,47 +806,80 @@ async function decryptChunkedV4(
     throw foreignOrCorrupt(path);
   }
 
-  const keyId = toHex(hdrKeyId);
-  const chunks: ArrayBuffer[] = [];
-  let offset = ctEnd;
+  const plainHashes: Uint8Array[] = [];
   for (let i = 0; i < chunkCount; i++) {
-    if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
-      throw foreignOrCorrupt(path);
-    }
-    const cKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
-    if (toHex(cKeyId) !== keyId) throw foreignOrCorrupt(path);
-    const cSalt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
-    const cIvOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
-    const cIv = copyBuffer(bytes.slice(cIvOff, cIvOff + IV_BYTES));
-    const cVerOff = cIvOff + IV_BYTES;
-    const cCtLen = dv.getUint32(cVerOff + VERSION_BYTES, false);
-    const cIdx = dv.getUint32(cVerOff + VERSION_BYTES + CT_LEN_BYTES, false);
-    const cStart = offset + V3_HEADER_BYTES;
-    const cEnd = cStart + cCtLen + 16;
-    if (cIdx === CHUNK_INDEX_MANIFEST || cEnd > bytes.length) throw foreignOrCorrupt(path);
+    plainHashes.push(hashConcat.slice(i * MANIFEST_BYTES, (i + 1) * MANIFEST_BYTES));
+  }
+  return {
+    keyId: toHex(hdrKeyId),
+    version,
+    chunkCount,
+    plainHashes,
+    bytesConsumed: ctEnd - offset,
+  };
+}
 
-    const expectedPlainHash = hashConcat.subarray(i * MANIFEST_BYTES, (i + 1) * MANIFEST_BYTES);
-    const cKey = await keyForSalt(cSalt);
-    let pt: ArrayBuffer;
-    try {
-      pt = await subtle().decrypt(
-        {
-          name: 'AES-GCM',
-          iv: cIv,
-          additionalData: aadV4Chunk(path, cKeyId, cCtLen, expectedPlainHash),
-        },
-        cKey,
-        copyBuffer(bytes.subarray(cStart, cEnd)),
-      );
-    } catch {
-      throw foreignOrCorrupt(path);
-    }
-    const actualPlainHash = new Uint8Array(await subtle().digest('SHA-256', pt));
-    if (!bytesEqual(actualPlainHash, expectedPlainHash)) {
-      throw foreignOrCorrupt(path);
-    }
-    chunks.push(pt);
-    offset = cEnd;
+/** Decrypt and verify a single v4 data chunk at `offset`. */
+async function decryptChunkV4At(
+  bytes: Uint8Array,
+  offset: number,
+  keyForSalt: (salt: Uint8Array) => Promise<CryptoKey>,
+  path: string,
+  expectedPlainHash: Uint8Array,
+  expectedKeyId?: string,
+): Promise<{ plaintext: ArrayBuffer; bytesConsumed: number }> {
+  if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
+    throw foreignOrCorrupt(path);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const cKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
+  if (expectedKeyId && toHex(cKeyId) !== expectedKeyId) throw foreignOrCorrupt(path);
+  const cSalt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
+  const cIvOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
+  const cIv = copyBuffer(bytes.slice(cIvOff, cIvOff + IV_BYTES));
+  const cVerOff = cIvOff + IV_BYTES;
+  const cCtLen = dv.getUint32(cVerOff + VERSION_BYTES, false);
+  const cIdx = dv.getUint32(cVerOff + VERSION_BYTES + CT_LEN_BYTES, false);
+  const cStart = offset + V3_HEADER_BYTES;
+  const cEnd = cStart + cCtLen + 16;
+  if (cIdx === CHUNK_INDEX_MANIFEST || cEnd > bytes.length) throw foreignOrCorrupt(path);
+
+  const cKey = await keyForSalt(cSalt);
+  let pt: ArrayBuffer;
+  try {
+    pt = await subtle().decrypt(
+      {
+        name: 'AES-GCM',
+        iv: cIv,
+        additionalData: aadV4Chunk(path, cKeyId, cCtLen, expectedPlainHash),
+      },
+      cKey,
+      copyBuffer(bytes.subarray(cStart, cEnd)),
+    );
+  } catch {
+    throw foreignOrCorrupt(path);
+  }
+  const actualPlainHash = new Uint8Array(await subtle().digest('SHA-256', pt));
+  if (!bytesEqual(actualPlainHash, expectedPlainHash)) {
+    throw foreignOrCorrupt(path);
+  }
+  return { plaintext: pt, bytesConsumed: cEnd - offset };
+}
+
+/** BK-6: decrypt a v4 chunked blob (manifest packet followed by K reusable data chunks). */
+async function decryptChunkedV4(
+  bytes: Uint8Array,
+  keyForSalt: (salt: Uint8Array) => Promise<CryptoKey>,
+  path: string,
+  fileManifest: Uint8Array,
+): Promise<DecryptedChunked> {
+  const mf = await decryptManifestV4At(bytes, 0, keyForSalt, path, fileManifest);
+  const chunks: ArrayBuffer[] = [];
+  let offset = mf.bytesConsumed;
+  for (let i = 0; i < mf.chunkCount; i++) {
+    const res = await decryptChunkV4At(bytes, offset, keyForSalt, path, mf.plainHashes[i], mf.keyId);
+    chunks.push(res.plaintext);
+    offset += res.bytesConsumed;
   }
   if (offset !== bytes.length) throw foreignOrCorrupt(path);
 
@@ -847,7 +890,7 @@ async function decryptChunkedV4(
     out.set(new Uint8Array(c), o);
     o += c.byteLength;
   }
-  return { plaintext: out.buffer as ArrayBuffer, keyId, version, chunkCount };
+  return { plaintext: out.buffer as ArrayBuffer, keyId: mf.keyId, version: mf.version, chunkCount: mf.chunkCount };
 }
 
 /**
@@ -925,5 +968,24 @@ export class CryptoManager {
 
   async decryptChunked(blob: ArrayBuffer, path: string, fileManifest: Uint8Array): Promise<DecryptedChunked> {
     return decryptChunked(blob, (salt) => this.keyForSalt(salt), path, fileManifest);
+  }
+
+  async decryptManifestV4(packet: ArrayBuffer, path: string, fileManifest: Uint8Array): Promise<DecryptedManifestV4> {
+    const bytes = new Uint8Array(packet);
+    const res = await decryptManifestV4At(bytes, 0, (salt) => this.keyForSalt(salt), path, fileManifest);
+    if (res.bytesConsumed !== bytes.length) throw foreignOrCorrupt(path);
+    return res;
+  }
+
+  async decryptChunkV4(
+    packet: ArrayBuffer,
+    path: string,
+    expectedPlainHash: Uint8Array,
+    expectedKeyId?: string,
+  ): Promise<ArrayBuffer> {
+    const bytes = new Uint8Array(packet);
+    const res = await decryptChunkV4At(bytes, 0, (salt) => this.keyForSalt(salt), path, expectedPlainHash, expectedKeyId);
+    if (res.bytesConsumed !== bytes.length) throw foreignOrCorrupt(path);
+    return res.plaintext;
   }
 }

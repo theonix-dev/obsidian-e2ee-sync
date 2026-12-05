@@ -833,15 +833,63 @@ async function handleDownload(req, res, url, vault) {
   }
   if (!stat.isFile()) throw new HttpError(404, 'File not found.');
 
+  const rangeHeader = String(req.headers.range ?? '').trim();
+  if (rangeHeader) {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
+    if (!m) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+      res.end();
+      return;
+    }
+    const start = Number(m[1]);
+    const end = m[2] === '' ? stat.size - 1 : Number(m[2]);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start > end || end >= stat.size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+      res.end();
+      return;
+    }
+    res.writeHead(206, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+      'Content-Length': end - start + 1,
+      'Accept-Ranges': 'bytes',
+      'X-File-Mtime': String(entry.mtime),
+      'Cache-Control': 'no-store',
+    });
+    const stream = fs.createReadStream(target, { start, end });
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+    return;
+  }
+
   res.writeHead(200, {
     'Content-Type': 'application/octet-stream',
     'Content-Length': stat.size,
+    'Accept-Ranges': 'bytes',
     'X-File-Mtime': String(entry.mtime),
     'Cache-Control': 'no-store',
   });
   const stream = fs.createReadStream(target);
   stream.on('error', () => res.destroy());
   stream.pipe(res);
+}
+
+/**
+ * Return the chunk offset/length/hash map for a chunk-assembled live file
+ * so clients can download only changed chunks via Range requests.
+ */
+async function handleChunkMap(req, res, url, vault) {
+  const rawPath = url.searchParams.get('path');
+  if (rawPath === null) throw new HttpError(400, 'Missing ?path= parameter.');
+  const clientPath = sanitizePath(rawPath);
+  if (!clientPath) throw new HttpError(400, 'Invalid file path.');
+
+  const entry = vault.index.get(clientPath);
+  if (!entry || entry.deleted) throw new HttpError(404, 'File not found.');
+
+  const parts = await readChunkMap(vault, clientPath);
+  if (parts.length === 0) throw new HttpError(404, 'No chunk map available for this path.');
+  sendJson(res, 200, { path: clientPath, parts });
 }
 
 async function handleDelete(req, res, url, vault) {
@@ -1055,6 +1103,8 @@ const server = http.createServer((req, res) => {
         return await handleUploadCommit(req, res, url, vault);
       case 'GET /api/download':
         return await handleDownload(req, res, url, vault);
+      case 'GET /api/chunk-map':
+        return await handleChunkMap(req, res, url, vault);
       case 'DELETE /api/delete':
         return await handleDelete(req, res, url, vault);
       case 'GET /api/versions':

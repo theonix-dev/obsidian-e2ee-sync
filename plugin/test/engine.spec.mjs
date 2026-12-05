@@ -207,15 +207,20 @@ class FakeServer {
     const total = ordered.reduce((n2, k) => n2 + st.parts.get(k).length, 0);
     const blob = new Uint8Array(total);
     const chunkMap = new Map();
+    const orderedParts = [];
     let o = 0;
     for (const k of ordered) {
       const partBytes = st.parts.get(k);
+      const h = await this.sha256Hex(partBytes);
       blob.set(partBytes, o);
-      chunkMap.set(await this.sha256Hex(partBytes), { offset: o, length: partBytes.length });
+      chunkMap.set(h, { offset: o, length: partBytes.length });
+      orderedParts.push({ offset: o, length: partBytes.length, hash: h });
       o += partBytes.length;
     }
     if (!this.chunkMaps) this.chunkMaps = new Map();
     this.chunkMaps.set(st.path, chunkMap);
+    if (!this.orderedChunkMaps) this.orderedChunkMaps = new Map();
+    this.orderedChunkMaps.set(st.path, orderedParts);
     this.staging.delete(uploadId);
     this.cursor += 1;
     const entry = {
@@ -230,6 +235,17 @@ class FakeServer {
     };
     this.files.set(st.path, { entry, bytes: blob });
     return { path: st.path, ...entry };
+  }
+
+  async getChunkMap(path) {
+    return this.orderedChunkMaps?.get(path) ?? null;
+  }
+
+  async downloadRange(path, start, end) {
+    this.downloadRangeCalls = (this.downloadRangeCalls ?? 0) + 1;
+    const f = this.files.get(path);
+    if (!f || !f.bytes) throw new engine.ApiError('Not found.', 404);
+    return f.bytes.slice(start, end + 1).buffer;
   }
 }
 
@@ -810,6 +826,10 @@ async function run() {
     await a.vault.createBinary('media/huge.bin', big.buffer);
     await sync(a, 'initial chunked push');
 
+    // Second device B pulls the initial v4 file BEFORE A edits 1 byte.
+    const b = makeDevice('B', new FakeVault(), server);
+    await sync(b, 'B pulls initial huge.bin');
+
     const base = a.journal['media/huge.bin']?.baseChunkHashes;
     ok(Array.isArray(base) && base.length >= 3 && base.every((h) => /^[0-9a-f]{64}$/.test(h)),
       `journal stores the plaintext chunk hashes (${base?.length ?? 0} chunks)`);
@@ -836,12 +856,14 @@ async function run() {
     ok(server.uploadChunkCalls > 0 && server.uploadChunkCalls <= 5,
       `BK-6 true delta upload sent only ${server.uploadChunkCalls} parts (manifest + changed chunk) instead of ${next.length + 1}`);
 
-    // Second device B pulls and decrypts the delta-reassembled v4 blob.
-    const b = makeDevice('B', new FakeVault(), server);
-    await sync(b, 'B pulls delta-reassembled v4 file');
+    // Second device B delta-pulls only the manifest + changed chunk via Range.
+    server.downloadRangeCalls = 0;
+    await sync(b, 'B delta-pulls updated huge.bin');
     const bBytes = new Uint8Array(await b.vault.readBinary(b.vault.getAbstractFileByPath('media/huge.bin')));
     ok(bBytes.length === modifiedBig.length && bBytes[Math.floor(bBytes.length / 2)] === modifiedBig[Math.floor(modifiedBig.length / 2)],
       'B decrypts the server-reassembled v4 delta blob identically');
+    ok(server.downloadRangeCalls > 0 && server.downloadRangeCalls <= 5,
+      `delta download fetched only ${server.downloadRangeCalls} Range parts (manifest + changed chunk) instead of ${next.length + 1}`);
 
     // Single-shot uploads carry no baseline.
     await a.vault.createBinary('small.md', utf8('# small\n'));
