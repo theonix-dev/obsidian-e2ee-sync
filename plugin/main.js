@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => E2eeSyncPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 
 // src/api.ts
 var import_obsidian = require("obsidian");
@@ -310,7 +310,162 @@ var SyncApi = class {
 };
 
 // src/syncEngine.ts
+var import_obsidian3 = require("obsidian");
+
+// src/planner.ts
 var import_obsidian2 = require("obsidian");
+var VERIFIER_PREFIX = ".e2ee-verifier.";
+var VERIFIER_LEGACY_PATH = ".e2ee-sync-verifier.v1";
+function verifierPathFor(keyIdHex) {
+  return VERIFIER_PREFIX + keyIdHex;
+}
+function isVerifierPath(p) {
+  return p === VERIFIER_LEGACY_PATH || p.startsWith(VERIFIER_PREFIX);
+}
+var EXCLUDED_PREFIXES = [".trash/"];
+var IGNORE_FILE = ".syncignore";
+var EXCLUDED_NAMES = /* @__PURE__ */ new Set([".DS_Store", "Thumbs.db", "desktop.ini", IGNORE_FILE]);
+function canonicalPath(p) {
+  return (0, import_obsidian2.normalizePath)(p).normalize("NFC");
+}
+function isSyncablePath(p, configDir, ignores) {
+  if (isVerifierPath(p)) return false;
+  const name = p.slice(p.lastIndexOf("/") + 1);
+  if (EXCLUDED_NAMES.has(name)) return false;
+  const prefixes = [`${configDir.replace(/\/+$/, "")}/`, ...EXCLUDED_PREFIXES];
+  for (const prefix of prefixes) {
+    if (p === prefix.slice(0, -1) || p.startsWith(prefix)) return false;
+  }
+  if (ignores == null ? void 0 : ignores.isIgnored(p)) return false;
+  return true;
+}
+function isConfigSyncablePath(rest, allow) {
+  if (!allow.enabled) return false;
+  const segs = rest.split("/").filter((s) => s !== "");
+  if (segs.length === 0) return false;
+  const top = segs[0];
+  if (segs.length === 1) {
+    if (top === "workspace.json") return allow.workspace;
+    if (top === "appearance.json") return allow.appearance;
+    if (top === "app.json") return allow.app;
+    if (top === "hotkeys.json") return allow.hotkeys;
+    return false;
+  }
+  if (top === "snippets") return allow.snippets;
+  if (top === "themes") return allow.themes;
+  if (top === "plugins") {
+    if (segs.length !== 3) return false;
+    const file = segs[2];
+    if (file === "data.json") return allow.pluginData;
+    if (file === "main.js" || file === "manifest.json" || file === "styles.css") {
+      return allow.pluginCode;
+    }
+    return false;
+  }
+  return false;
+}
+function planSync(locals, remote, journal, configDir, ignores) {
+  var _a2;
+  const ops = [];
+  const byLower = /* @__PURE__ */ new Map();
+  for (const p of locals.keys()) {
+    const lower = p.toLowerCase();
+    const group = (_a2 = byLower.get(lower)) != null ? _a2 : [];
+    group.push(p);
+    byLower.set(lower, group);
+  }
+  const caseRenamed = /* @__PURE__ */ new Set();
+  for (const [, group] of byLower) {
+    if (group.length < 2) continue;
+    group.sort();
+    for (const p of group.slice(1)) {
+      caseRenamed.add(p);
+      ops.push({ action: "case-rename", path: p, local: locals.get(p) });
+    }
+  }
+  const paths = /* @__PURE__ */ new Set([
+    ...locals.keys(),
+    ...Object.keys(journal),
+    ...remote.keys()
+  ]);
+  for (const path of paths) {
+    if (!isSyncablePath(path, configDir, ignores)) continue;
+    if (caseRenamed.has(path)) continue;
+    const local = locals.get(path);
+    const record = journal[path];
+    const entry = remote.get(path);
+    const rem = entry == null ? void 0 : entry.info;
+    const remoteKey = entry == null ? void 0 : entry.key;
+    if (rem && !rem.deleted) {
+      const remoteChanged = !record || rem.hash !== record.remoteHash;
+      if (local) {
+        const localChanged = !record || local.stat.mtime > record.localMtime;
+        if (localChanged && remoteChanged) {
+          if (record) {
+            ops.push({ action: "conflict", path, local, remote: rem, remoteKey });
+          } else if (rem.mtime >= local.stat.mtime) {
+            ops.push({ action: "pull", path, local, remote: rem, remoteKey });
+          } else {
+            ops.push({ action: "push", path, local });
+          }
+        } else if (localChanged) {
+          ops.push({ action: "push", path, local });
+        } else if (remoteChanged) {
+          ops.push({ action: "pull", path, local, remote: rem, remoteKey });
+        }
+      } else if (record && !remoteChanged) {
+        ops.push({ action: "delete-remote", path, remote: rem, remoteKey });
+      } else {
+        ops.push({ action: "pull", path, remote: rem, remoteKey });
+      }
+    } else {
+      if (!local) {
+        if (record) ops.push({ action: "forget", path });
+        continue;
+      }
+      const localChanged = !record || local.stat.mtime > record.localMtime;
+      if (localChanged) {
+        ops.push({ action: "push", path, local });
+      } else {
+        ops.push({ action: "delete-local", path, local });
+      }
+    }
+  }
+  return ops;
+}
+function findCaseVariant(path, localPaths) {
+  const lower = path.toLowerCase();
+  for (const p of localPaths) {
+    if (p !== path && p.toLowerCase() === lower) return p;
+  }
+  return null;
+}
+function rollbackReason(recordVersion, packetVersion) {
+  if (recordVersion === void 0 || recordVersion <= 0) return null;
+  if (packetVersion === 0) {
+    return `Rollback detected: the file arrived as a pre-v3 packet after version ${recordVersion} was already synced \u2014 refusing to overwrite local state.`;
+  }
+  if (packetVersion < recordVersion) {
+    return `Rollback detected: the file arrived as version ${packetVersion}, but this device already synced version ${recordVersion} \u2014 refusing to overwrite local state.`;
+  }
+  return null;
+}
+function countPendingRemoteChanges(remoteFiles, journal, configJournal) {
+  let count = 0;
+  for (const [rawPath, info] of Object.entries(remoteFiles)) {
+    if (!info) continue;
+    const path = canonicalPath(rawPath);
+    if (isVerifierPath(path)) continue;
+    const rec = path.startsWith("config/") ? configJournal == null ? void 0 : configJournal[path] : journal[path];
+    if (rec == null ? void 0 : rec.ignored) continue;
+    if (info.deleted) {
+      if (rec) count++;
+    } else if (!rec || rec.remoteHash !== info.hash) {
+      count++;
+    }
+  }
+  return count;
+}
 
 // src/crypto.ts
 var PBKDF2_ITERATIONS = 21e4;
@@ -1462,15 +1617,7 @@ function findConflictCopies(files) {
 var DEBOUNCE_MS = 2500;
 var IGNORE_WINDOW_MS = 500;
 var JOURNAL_FLUSH_EVERY = 20;
-var VERIFIER_PREFIX = ".e2ee-verifier.";
-var VERIFIER_LEGACY_PATH = ".e2ee-sync-verifier.v1";
 var VERIFIER_PLAINTEXT = new TextEncoder().encode("e2ee-verifier-v1\0");
-function verifierPathFor(keyIdHex) {
-  return VERIFIER_PREFIX + keyIdHex;
-}
-function isVerifierPath(p) {
-  return p === VERIFIER_LEGACY_PATH || p.startsWith(VERIFIER_PREFIX);
-}
 function hexToBytes(hex) {
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) {
@@ -1485,151 +1632,7 @@ var CHUNK_RETRIES = 2;
 var CHUNK_UPLOAD_CONCURRENCY = 4;
 var MAX_STAGING_CHUNKS = 1e5;
 var MAX_BASE_CHUNK_HASHES = 2048;
-var EXCLUDED_PREFIXES = [".trash/"];
-var IGNORE_FILE = ".syncignore";
-var EXCLUDED_NAMES = /* @__PURE__ */ new Set([".DS_Store", "Thumbs.db", "desktop.ini", IGNORE_FILE]);
-function canonicalPath(p) {
-  return (0, import_obsidian2.normalizePath)(p).normalize("NFC");
-}
-function isSyncablePath(p, configDir, ignores) {
-  if (isVerifierPath(p)) return false;
-  const name = p.slice(p.lastIndexOf("/") + 1);
-  if (EXCLUDED_NAMES.has(name)) return false;
-  const prefixes = [`${configDir.replace(/\/+$/, "")}/`, ...EXCLUDED_PREFIXES];
-  for (const prefix of prefixes) {
-    if (p === prefix.slice(0, -1) || p.startsWith(prefix)) return false;
-  }
-  if (ignores == null ? void 0 : ignores.isIgnored(p)) return false;
-  return true;
-}
-function isConfigSyncablePath(rest, allow) {
-  if (!allow.enabled) return false;
-  const segs = rest.split("/").filter((s) => s !== "");
-  if (segs.length === 0) return false;
-  const top = segs[0];
-  if (segs.length === 1) {
-    if (top === "workspace.json") return allow.workspace;
-    if (top === "appearance.json") return allow.appearance;
-    if (top === "app.json") return allow.app;
-    if (top === "hotkeys.json") return allow.hotkeys;
-    return false;
-  }
-  if (top === "snippets") return allow.snippets;
-  if (top === "themes") return allow.themes;
-  if (top === "plugins") {
-    if (segs.length !== 3) return false;
-    const file = segs[2];
-    if (file === "data.json") return allow.pluginData;
-    if (file === "main.js" || file === "manifest.json" || file === "styles.css") {
-      return allow.pluginCode;
-    }
-    return false;
-  }
-  return false;
-}
 var CONFLICT_PROMPT_LIMIT = 5;
-function planSync(locals, remote, journal, configDir, ignores) {
-  var _a2;
-  const ops = [];
-  const byLower = /* @__PURE__ */ new Map();
-  for (const p of locals.keys()) {
-    const lower = p.toLowerCase();
-    const group = (_a2 = byLower.get(lower)) != null ? _a2 : [];
-    group.push(p);
-    byLower.set(lower, group);
-  }
-  const caseRenamed = /* @__PURE__ */ new Set();
-  for (const [, group] of byLower) {
-    if (group.length < 2) continue;
-    group.sort();
-    for (const p of group.slice(1)) {
-      caseRenamed.add(p);
-      ops.push({ action: "case-rename", path: p, local: locals.get(p) });
-    }
-  }
-  const paths = /* @__PURE__ */ new Set([
-    ...locals.keys(),
-    ...Object.keys(journal),
-    ...remote.keys()
-  ]);
-  for (const path of paths) {
-    if (!isSyncablePath(path, configDir, ignores)) continue;
-    if (caseRenamed.has(path)) continue;
-    const local = locals.get(path);
-    const record = journal[path];
-    const entry = remote.get(path);
-    const rem = entry == null ? void 0 : entry.info;
-    const remoteKey = entry == null ? void 0 : entry.key;
-    if (rem && !rem.deleted) {
-      const remoteChanged = !record || rem.hash !== record.remoteHash;
-      if (local) {
-        const localChanged = !record || local.stat.mtime > record.localMtime;
-        if (localChanged && remoteChanged) {
-          if (record) {
-            ops.push({ action: "conflict", path, local, remote: rem, remoteKey });
-          } else if (rem.mtime >= local.stat.mtime) {
-            ops.push({ action: "pull", path, local, remote: rem, remoteKey });
-          } else {
-            ops.push({ action: "push", path, local });
-          }
-        } else if (localChanged) {
-          ops.push({ action: "push", path, local });
-        } else if (remoteChanged) {
-          ops.push({ action: "pull", path, local, remote: rem, remoteKey });
-        }
-      } else if (record && !remoteChanged) {
-        ops.push({ action: "delete-remote", path, remote: rem, remoteKey });
-      } else {
-        ops.push({ action: "pull", path, remote: rem, remoteKey });
-      }
-    } else {
-      if (!local) {
-        if (record) ops.push({ action: "forget", path });
-        continue;
-      }
-      const localChanged = !record || local.stat.mtime > record.localMtime;
-      if (localChanged) {
-        ops.push({ action: "push", path, local });
-      } else {
-        ops.push({ action: "delete-local", path, local });
-      }
-    }
-  }
-  return ops;
-}
-function findCaseVariant(path, localPaths) {
-  const lower = path.toLowerCase();
-  for (const p of localPaths) {
-    if (p !== path && p.toLowerCase() === lower) return p;
-  }
-  return null;
-}
-function rollbackReason(recordVersion, packetVersion) {
-  if (recordVersion === void 0 || recordVersion <= 0) return null;
-  if (packetVersion === 0) {
-    return `Rollback detected: the file arrived as a pre-v3 packet after version ${recordVersion} was already synced \u2014 refusing to overwrite local state.`;
-  }
-  if (packetVersion < recordVersion) {
-    return `Rollback detected: the file arrived as version ${packetVersion}, but this device already synced version ${recordVersion} \u2014 refusing to overwrite local state.`;
-  }
-  return null;
-}
-function countPendingRemoteChanges(remoteFiles, journal, configJournal) {
-  let count = 0;
-  for (const [rawPath, info] of Object.entries(remoteFiles)) {
-    if (!info) continue;
-    const path = canonicalPath(rawPath);
-    if (isVerifierPath(path)) continue;
-    const rec = path.startsWith("config/") ? configJournal == null ? void 0 : configJournal[path] : journal[path];
-    if (rec == null ? void 0 : rec.ignored) continue;
-    if (info.deleted) {
-      if (rec) count++;
-    } else if (!rec || rec.remoteHash !== info.hash) {
-      count++;
-    }
-  }
-  return count;
-}
 var _SyncEngine = class _SyncEngine {
   constructor(ctx) {
     this.ctx = ctx;
@@ -1676,7 +1679,7 @@ var _SyncEngine = class _SyncEngine {
   /** Read the vault-root `.syncignore` (device-local policy; never synced). */
   async readSyncIgnoreFile() {
     const file = this.ctx.app.vault.getAbstractFileByPath(IGNORE_FILE);
-    if (!(file instanceof import_obsidian2.TFile)) return "";
+    if (!(file instanceof import_obsidian3.TFile)) return "";
     try {
       return new TextDecoder().decode(await this.ctx.app.vault.readBinary(file));
     } catch (e) {
@@ -1710,7 +1713,7 @@ var _SyncEngine = class _SyncEngine {
    */
   hasRealConfigFolder() {
     const existing = this.ctx.app.vault.getAbstractFileByPath("config");
-    return existing !== null && !(existing instanceof import_obsidian2.TFile);
+    return existing !== null && !(existing instanceof import_obsidian3.TFile);
   }
   /** 'config/<rest>' -> '<configDir>/<rest>'; null for vault-namespace paths. */
   serverPathToLocal(serverPath) {
@@ -2177,7 +2180,7 @@ var _SyncEngine = class _SyncEngine {
     const file = this.ctx.app.vault.getAbstractFileByPath(
       (_a2 = op.localPath) != null ? _a2 : op.local ? op.local.path : op.path
     );
-    if (!(file instanceof import_obsidian2.TFile)) return;
+    if (!(file instanceof import_obsidian3.TFile)) return;
     if (file.stat.size > MAX_FILE_BYTES) {
       throw new Error(
         `${op.path} is ${Math.round(file.stat.size / 1048576)} MB \u2014 above the sync limit of ${Math.round(MAX_FILE_BYTES / 1048576)} MB.`
@@ -2448,7 +2451,7 @@ var _SyncEngine = class _SyncEngine {
     const existing = this.ctx.app.vault.getAbstractFileByPath(
       !caseVariant && op.local ? op.local.path : targetLocal
     );
-    if (existing && !(existing instanceof import_obsidian2.TFile)) {
+    if (existing && !(existing instanceof import_obsidian3.TFile)) {
       throw new Error(`Local path exists but is a folder: ${targetLocal}`);
     }
     this.beginIgnore(targetLocal);
@@ -2465,7 +2468,7 @@ var _SyncEngine = class _SyncEngine {
     }
     const written = this.ctx.app.vault.getAbstractFileByPath(targetLocal);
     const journalEntry = {
-      localMtime: written instanceof import_obsidian2.TFile ? written.stat.mtime : Date.now(),
+      localMtime: written instanceof import_obsidian3.TFile ? written.stat.mtime : Date.now(),
       remoteHash: remote.hash,
       remoteMtime: remote.mtime,
       remoteVersion: packetVersion
@@ -2527,7 +2530,7 @@ var _SyncEngine = class _SyncEngine {
     if (!op.local || !op.remote || !(record == null ? void 0 : record.basePlain)) return false;
     if (!this.isMergeCandidate(op.path, record.basePlain.length)) return false;
     const local = this.ctx.app.vault.getAbstractFileByPath(op.local.path);
-    if (!(local instanceof import_obsidian2.TFile)) return false;
+    if (!(local instanceof import_obsidian3.TFile)) return false;
     if (local.stat.size > MERGE_MAX_BYTES) return false;
     const remote = op.remote;
     let packet;
@@ -2554,7 +2557,7 @@ var _SyncEngine = class _SyncEngine {
       throw error;
     }
     const written = this.ctx.app.vault.getAbstractFileByPath(localPath);
-    const mtime = written instanceof import_obsidian2.TFile ? written.stat.mtime : local.stat.mtime;
+    const mtime = written instanceof import_obsidian3.TFile ? written.stat.mtime : local.stat.mtime;
     const version = Math.max((_c = record.remoteVersion) != null ? _c : 0, (_d = remote.ver) != null ? _d : 0) + 1;
     const uploaded = await this.encryptAndUpload(setup, op.path, mergedBuffer, mtime, version);
     const journalEntry = {
@@ -2626,7 +2629,7 @@ var _SyncEngine = class _SyncEngine {
     const local = this.ctx.app.vault.getAbstractFileByPath(
       (_a2 = op.localPath) != null ? _a2 : op.local ? op.local.path : op.path
     );
-    if (!(local instanceof import_obsidian2.TFile)) return;
+    if (!(local instanceof import_obsidian3.TFile)) return;
     const plaintext = await this.ctx.app.vault.readBinary(local);
     const version = Math.max((_b = record == null ? void 0 : record.remoteVersion) != null ? _b : 0, (_d = (_c = op.remote) == null ? void 0 : _c.ver) != null ? _d : 0) + 1;
     const uploaded = await this.encryptAndUpload(
@@ -2663,7 +2666,7 @@ var _SyncEngine = class _SyncEngine {
     var _a2, _b, _c, _d, _e;
     if (!op.local) return;
     const local = this.ctx.app.vault.getAbstractFileByPath(op.local.path);
-    if (!(local instanceof import_obsidian2.TFile)) return;
+    if (!(local instanceof import_obsidian3.TFile)) return;
     const record = this.recordFor(op.path);
     if (this.mergeBaseEnabled()) {
       const merged = await this.tryMarkdownMerge(op, setup, summary, record);
@@ -2705,7 +2708,7 @@ var _SyncEngine = class _SyncEngine {
     }
     const written = this.ctx.app.vault.getAbstractFileByPath(conflictLocal);
     const conflictEntry = {
-      localMtime: written instanceof import_obsidian2.TFile ? written.stat.mtime : local.stat.mtime,
+      localMtime: written instanceof import_obsidian3.TFile ? written.stat.mtime : local.stat.mtime,
       remoteHash: uploaded.entry.hash,
       remoteMtime: uploaded.entry.mtime,
       remoteVersion: version
@@ -2725,9 +2728,9 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
   /** Keep-both for two local files differing only by ASCII case (PROB-4). */
   async doCaseRename(op, summary) {
     var _a2, _b;
-    const file = op.local instanceof import_obsidian2.TFile ? op.local : null;
+    const file = op.local instanceof import_obsidian3.TFile ? op.local : null;
     const target = file != null ? file : this.ctx.app.vault.getAbstractFileByPath((_a2 = op.localPath) != null ? _a2 : op.path);
-    if (!(target instanceof import_obsidian2.TFile)) return;
+    if (!(target instanceof import_obsidian3.TFile)) return;
     const localPath = (_b = op.localPath) != null ? _b : op.path;
     const renamed = this.uniqueConflictPath(localPath, "_case-collision_");
     this.beginIgnore(localPath);
@@ -2751,7 +2754,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
     var _a2;
     const localPath = (_a2 = op.localPath) != null ? _a2 : op.local ? op.local.path : op.path;
     const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
-    if (file instanceof import_obsidian2.TFile) {
+    if (file instanceof import_obsidian3.TFile) {
       this.beginIgnore(localPath);
       try {
         await this.ctx.app.vault.trash(file, true);
@@ -2937,7 +2940,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
         try {
           const localPath = (_a3 = this.serverPathToLocal(path)) != null ? _a3 : path;
           const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
-          if (!(file instanceof import_obsidian2.TFile)) {
+          if (!(file instanceof import_obsidian3.TFile)) {
             skipped.push(path);
             return;
           }
@@ -3286,19 +3289,19 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
     if (slash <= 0) return;
     const folderPath = filePath.slice(0, slash);
     const existing = this.ctx.app.vault.getAbstractFileByPath(folderPath);
-    if (existing instanceof import_obsidian2.TFolder) return;
+    if (existing instanceof import_obsidian3.TFolder) return;
     if (existing) throw new Error(`'${folderPath}' exists and is not a folder.`);
     let current = "";
     for (const segment of folderPath.split("/")) {
       current = current ? `${current}/${segment}` : segment;
       const entry = this.ctx.app.vault.getAbstractFileByPath(current);
-      if (entry instanceof import_obsidian2.TFolder) continue;
+      if (entry instanceof import_obsidian3.TFolder) continue;
       if (entry) throw new Error(`'${current}' exists and is not a folder.`);
       try {
         await this.ctx.app.vault.createFolder(current);
       } catch (e) {
         const raced = this.ctx.app.vault.getAbstractFileByPath(current);
-        if (!(raced instanceof import_obsidian2.TFolder)) throw new Error(`'${current}' exists and is not a folder.`);
+        if (!(raced instanceof import_obsidian3.TFolder)) throw new Error(`'${current}' exists and is not a folder.`);
       }
     }
   }
@@ -3379,7 +3382,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       const existing = this.ctx.app.vault.getAbstractFileByPath(cPath);
       this.beginIgnore(cPath);
       try {
-        if (existing instanceof import_obsidian2.TFile) {
+        if (existing instanceof import_obsidian3.TFile) {
           await this.ctx.app.vault.modifyBinary(existing, plaintext);
         } else {
           await this.ensureParentFolder(cPath);
@@ -3391,7 +3394,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       }
       const written = this.ctx.app.vault.getAbstractFileByPath(cPath);
       const entry = {
-        localMtime: written instanceof import_obsidian2.TFile ? written.stat.mtime : Date.now(),
+        localMtime: written instanceof import_obsidian3.TFile ? written.stat.mtime : Date.now(),
         remoteHash: restored.hash,
         remoteMtime: restored.mtime,
         remoteVersion: packetVersion
@@ -3440,7 +3443,7 @@ function isAutoSyncAllowed(wifiOnly, info) {
 }
 
 // src/settings.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 
 // node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode_exports = {};
@@ -5085,7 +5088,7 @@ var stringToBytes = qrcode.stringToBytes;
 // src/settings.ts
 var _a;
 var qrcode2 = (_a = qrcode_default) != null ? _a : qrcode_exports;
-var SetupQrModal = class extends import_obsidian3.Modal {
+var SetupQrModal = class extends import_obsidian4.Modal {
   constructor(app, code) {
     super(app);
     this.code = code;
@@ -5134,14 +5137,14 @@ var SetupQrModal = class extends import_obsidian3.Modal {
     copyBtn.onclick = async () => {
       try {
         await navigator.clipboard.writeText(this.code);
-        new import_obsidian3.Notice("E2EE Sync: setup code copied to clipboard.", 3500);
+        new import_obsidian4.Notice("E2EE Sync: setup code copied to clipboard.", 3500);
       } catch (error) {
-        new import_obsidian3.Notice(`E2EE Sync: copy failed \u2014 ${errorMessage(error)}`, 6e3);
+        new import_obsidian4.Notice(`E2EE Sync: copy failed \u2014 ${errorMessage(error)}`, 6e3);
       }
     };
   }
 };
-var ImportSetupModal = class extends import_obsidian3.Modal {
+var ImportSetupModal = class extends import_obsidian4.Modal {
   constructor(app, onImport) {
     super(app);
     this.onImport = onImport;
@@ -5164,14 +5167,14 @@ var ImportSetupModal = class extends import_obsidian3.Modal {
         await this.onImport(input.value);
         this.close();
       } catch (error) {
-        new import_obsidian3.Notice(`E2EE Sync: ${errorMessage(error)}`, 6e3);
+        new import_obsidian4.Notice(`E2EE Sync: ${errorMessage(error)}`, 6e3);
       }
     };
     window.setTimeout(() => input.focus(), 50);
   }
 };
 var INTRO_TEXT = "Files are encrypted on this device before upload; file paths, sizes, and timestamps remain visible to the server.";
-var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
+var E2eeSyncSettingTab = class extends import_obsidian4.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -5478,12 +5481,12 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     const url = this.plugin.settings.serverUrl.trim();
     const token = this.plugin.effectiveApiToken;
     if (!url || !token) {
-      new import_obsidian3.Notice("E2EE Sync: enter Server URL and API token first.", 5e3);
+      new import_obsidian4.Notice("E2EE Sync: enter Server URL and API token first.", 5e3);
       return;
     }
     const urlProblem = validateServerUrl(url);
     if (urlProblem) {
-      new import_obsidian3.Notice(`E2EE Sync: ${urlProblem}`, 6e3);
+      new import_obsidian4.Notice(`E2EE Sync: ${urlProblem}`, 6e3);
       return;
     }
     try {
@@ -5492,7 +5495,7 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
       });
       new SetupQrModal(this.app, code).open();
     } catch (error) {
-      new import_obsidian3.Notice(`E2EE Sync: could not generate setup code \u2014 ${errorMessage(error)}`, 6e3);
+      new import_obsidian4.Notice(`E2EE Sync: could not generate setup code \u2014 ${errorMessage(error)}`, 6e3);
     }
   }
   async importSetupCode(raw) {
@@ -5502,7 +5505,7 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     await this.plugin.saveSettings();
     this.update();
     this.refreshActionButtons();
-    new import_obsidian3.Notice("E2EE Sync: connection setup imported. Enter your E2EE password if needed.", 4500);
+    new import_obsidian4.Notice("E2EE Sync: connection setup imported. Enter your E2EE password if needed.", 4500);
   }
   renderSecretInput(setting, opts) {
     let inputEl = null;
@@ -5650,17 +5653,17 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
     const s = this.plugin.settings;
     const apiToken = this.plugin.effectiveApiToken;
     if (!s.serverUrl.trim() || !apiToken) {
-      new import_obsidian3.Notice("E2EE Sync: enter the server URL and API token first.", 6e3);
+      new import_obsidian4.Notice("E2EE Sync: enter the server URL and API token first.", 6e3);
       return;
     }
     const urlProblem = validateServerUrl(s.serverUrl);
     if (urlProblem) {
-      new import_obsidian3.Notice(`E2EE Sync: ${urlProblem}`, 6e3);
+      new import_obsidian4.Notice(`E2EE Sync: ${urlProblem}`, 6e3);
       return;
     }
     this.isTestingConnection = true;
     this.refreshActionButtons();
-    const notice = new import_obsidian3.Notice("E2EE Sync: testing connection\u2026", 0);
+    const notice = new import_obsidian4.Notice("E2EE Sync: testing connection\u2026", 0);
     const startedAt = Date.now();
     try {
       const api = new SyncApi(s.serverUrl, apiToken);
@@ -5701,7 +5704,7 @@ var E2eeSyncSettingTab = class extends import_obsidian3.PluginSettingTab {
 };
 
 // src/onboarding.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 function shouldShowFirstRunWizard(settings) {
   return !settings.onboardingCompleted && !settings.serverUrl.trim() && !settings.apiToken.trim();
 }
@@ -5719,7 +5722,7 @@ function validateWizardStep2(password, confirmPassword) {
   if (password !== confirmPassword) return "Passwords do not match.";
   return null;
 }
-var OnboardingWizardModal = class extends import_obsidian4.Modal {
+var OnboardingWizardModal = class extends import_obsidian5.Modal {
   constructor(app, initial, onComplete, onSkip) {
     super(app);
     this.onComplete = onComplete;
@@ -5756,7 +5759,7 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
       cls: "setting-item-description"
     });
     let setupCode = "";
-    new import_obsidian4.Setting(root).setName("Setup code (optional)").setDesc("Paste an e2ee-sync-v1:... string copied from another device.").addText((text) => {
+    new import_obsidian5.Setting(root).setName("Setup code (optional)").setDesc("Paste an e2ee-sync-v1:... string copied from another device.").addText((text) => {
       text.setPlaceholder("e2ee-sync-v1:...").onChange((v) => {
         setupCode = v;
       });
@@ -5768,14 +5771,14 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
           this.apiToken = profile.apiToken;
           this.connectionStatus = null;
           this.serverInfo = null;
-          new import_obsidian4.Notice("E2EE Sync: setup code applied.", 3e3);
+          new import_obsidian5.Notice("E2EE Sync: setup code applied.", 3e3);
           this.renderStep();
         } catch (error) {
-          new import_obsidian4.Notice(`E2EE Sync: ${errorMessage(error)}`, 5e3);
+          new import_obsidian5.Notice(`E2EE Sync: ${errorMessage(error)}`, 5e3);
         }
       });
     });
-    new import_obsidian4.Setting(root).setName("Server URL").setDesc("Base URL of your sync server (HTTPS recommended).").addText((text) => {
+    new import_obsidian5.Setting(root).setName("Server URL").setDesc("Base URL of your sync server (HTTPS recommended).").addText((text) => {
       text.setPlaceholder("https://sync.example.com").setValue(this.serverUrl);
       text.inputEl.setAttribute("autocapitalize", "off");
       text.inputEl.setAttribute("autocorrect", "off");
@@ -5786,13 +5789,13 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
         this.serverInfo = null;
       });
     });
-    const tokenSetting = new import_obsidian4.Setting(root).setName("API token").setDesc("Bearer token configured on your server (AUTH_TOKEN / AUTH_TOKENS / VAULT_TOKENS).");
+    const tokenSetting = new import_obsidian5.Setting(root).setName("API token").setDesc("Bearer token configured on your server (AUTH_TOKEN / AUTH_TOKENS / VAULT_TOKENS).");
     this.addMaskedInput(tokenSetting, "Paste API token", this.apiToken, (v) => {
       this.apiToken = v.trim();
       this.connectionStatus = null;
       this.serverInfo = null;
     });
-    const testSetting = new import_obsidian4.Setting(root).setName("Verify connection").setDesc("Checks server reachability, authentication, and existing vault state.");
+    const testSetting = new import_obsidian5.Setting(root).setName("Verify connection").setDesc("Checks server reachability, authentication, and existing vault state.");
     testSetting.addButton((btn) => {
       btn.setButtonText(this.isTesting ? "Testing\u2026" : "Test connection");
       if (this.isTesting) btn.setDisabled(true);
@@ -5804,7 +5807,7 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
         cls: this.connectionStatus.ok ? "e2ee-wizard-status-ok" : "e2ee-wizard-status-err"
       });
     }
-    const nav = new import_obsidian4.Setting(root);
+    const nav = new import_obsidian5.Setting(root);
     nav.addButton((btn) => {
       btn.setButtonText("Skip for now").onClick(() => {
         void Promise.resolve(this.onSkip()).finally(() => this.close());
@@ -5814,7 +5817,7 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
       btn.setButtonText("Next \u2192").setCta().onClick(() => {
         const err = validateWizardStep1(this.serverUrl, this.apiToken);
         if (err) {
-          new import_obsidian4.Notice(`E2EE Sync: ${err}`, 5e3);
+          new import_obsidian5.Notice(`E2EE Sync: ${err}`, 5e3);
           return;
         }
         this.step = 2;
@@ -5860,23 +5863,23 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
       text: hasExistingKeys ? "This server already contains encrypted files. Enter the exact E2EE password used on your other devices." : "Choose a strong E2EE password. It encrypts your vault locally and never leaves this device.",
       cls: "setting-item-description"
     });
-    const pwSetting = new import_obsidian4.Setting(root).setName("E2EE password");
+    const pwSetting = new import_obsidian5.Setting(root).setName("E2EE password");
     this.addMaskedInput(pwSetting, "Enter encryption password", this.password, (v) => {
       this.password = v;
       this.passwordStatus = null;
     });
-    const confirmSetting = new import_obsidian4.Setting(root).setName("Confirm password");
+    const confirmSetting = new import_obsidian5.Setting(root).setName("Confirm password");
     this.addMaskedInput(confirmSetting, "Re-enter encryption password", this.confirmPassword, (v) => {
       this.confirmPassword = v;
       this.passwordStatus = null;
     });
-    new import_obsidian4.Setting(root).setName("Remember password on this device").setDesc("When off, the password is kept in memory only and prompted once per Obsidian session.").addToggle((toggle) => {
+    new import_obsidian5.Setting(root).setName("Remember password on this device").setDesc("When off, the password is kept in memory only and prompted once per Obsidian session.").addToggle((toggle) => {
       toggle.setValue(this.rememberPassword).onChange((v) => {
         this.rememberPassword = v;
       });
     });
     if (hasExistingKeys) {
-      new import_obsidian4.Setting(root).setName("Verify password against server").setDesc("Checks whether this password matches the encrypted files already on the server.").addButton((btn) => {
+      new import_obsidian5.Setting(root).setName("Verify password against server").setDesc("Checks whether this password matches the encrypted files already on the server.").addButton((btn) => {
         btn.setButtonText("Verify password").onClick(() => void this.verifyStep2Password());
       });
     }
@@ -5886,7 +5889,7 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
         cls: this.passwordStatus.ok ? "e2ee-wizard-status-ok" : "e2ee-wizard-status-err"
       });
     }
-    const nav = new import_obsidian4.Setting(root);
+    const nav = new import_obsidian5.Setting(root);
     nav.addButton((btn) => {
       btn.setButtonText("\u2190 Back").onClick(() => {
         this.step = 1;
@@ -5897,7 +5900,7 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
       btn.setButtonText("Next \u2192").setCta().onClick(() => {
         const err = validateWizardStep2(this.password, this.confirmPassword);
         if (err) {
-          new import_obsidian4.Notice(`E2EE Sync: ${err}`, 5e3);
+          new import_obsidian5.Notice(`E2EE Sync: ${err}`, 5e3);
           return;
         }
         this.step = 3;
@@ -5959,7 +5962,7 @@ var OnboardingWizardModal = class extends import_obsidian4.Modal {
       };
       void Promise.resolve(this.onComplete(result)).finally(() => this.close());
     };
-    const actions = new import_obsidian4.Setting(root);
+    const actions = new import_obsidian5.Setting(root);
     actions.addButton((btn) => {
       btn.setButtonText("\u2190 Back").onClick(() => {
         this.step = 2;
@@ -6038,7 +6041,7 @@ function confirmDialog(app, title, body, confirmText) {
         resolve(value);
       }
     };
-    new class extends import_obsidian5.Modal {
+    new class extends import_obsidian6.Modal {
       constructor() {
         super(app);
       }
@@ -6084,7 +6087,7 @@ function createPasswordField(parentEl, placeholder) {
   };
   return input;
 }
-var PasswordPromptModal = class extends import_obsidian5.Modal {
+var PasswordPromptModal = class extends import_obsidian6.Modal {
   constructor(app, onSubmit) {
     super(app);
     this.onSubmit = onSubmit;
@@ -6124,7 +6127,7 @@ var PasswordPromptModal = class extends import_obsidian5.Modal {
     super.onClose();
   }
 };
-var IntegrityReportModal = class extends import_obsidian5.Modal {
+var IntegrityReportModal = class extends import_obsidian6.Modal {
   constructor(app, hashMismatch, decryptFailed, otherFailures, onAction) {
     super(app);
     this.hashMismatch = hashMismatch;
@@ -6158,7 +6161,7 @@ var IntegrityReportModal = class extends import_obsidian5.Modal {
     repair.onclick = () => done(true);
   }
 };
-var ConflictModal = class extends import_obsidian5.Modal {
+var ConflictModal = class extends import_obsidian6.Modal {
   constructor(app, path, info, onSubmit) {
     super(app);
     this.path = path;
@@ -6218,7 +6221,7 @@ var ConflictModal = class extends import_obsidian5.Modal {
     super.onClose();
   }
 };
-var VersionHistoryModal = class extends import_obsidian5.Modal {
+var VersionHistoryModal = class extends import_obsidian6.Modal {
   constructor(app, filePath, versions, onRestore) {
     super(app);
     this.filePath = filePath;
@@ -6261,7 +6264,7 @@ var VersionHistoryModal = class extends import_obsidian5.Modal {
     }
   }
 };
-var ConflictCopiesModal = class extends import_obsidian5.Modal {
+var ConflictCopiesModal = class extends import_obsidian6.Modal {
   constructor(app, items, onDelete) {
     super(app);
     this.items = items;
@@ -6318,7 +6321,7 @@ var ConflictCopiesModal = class extends import_obsidian5.Modal {
     };
   }
 };
-var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
+var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
     this.settings = { ...DEFAULT_SETTINGS };
@@ -6408,7 +6411,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
       },
       persist: () => this.saveData({ settings: this.settings, journal: this.journal, configJournal: this.configJournal }),
       setStatus: (status, message) => this.updateStatus(status, message),
-      notify: (message, timeout) => new import_obsidian5.Notice(message, timeout != null ? timeout : 6e3),
+      notify: (message, timeout) => new import_obsidian6.Notice(message, timeout != null ? timeout : 6e3),
       confirmMassDeletion: (deletedCount, localCount) => confirmDialog(
         this.app,
         "E2EE Sync: mass deletion detected",
@@ -6480,7 +6483,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
     });
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, abstractFile) => {
-        if (!(abstractFile instanceof import_obsidian5.TFile) && !(abstractFile instanceof import_obsidian5.TFolder)) return;
+        if (!(abstractFile instanceof import_obsidian6.TFile) && !(abstractFile instanceof import_obsidian6.TFolder)) return;
         const cfgPrefix = `${this.app.vault.configDir}/`;
         if (abstractFile.path === this.app.vault.configDir || abstractFile.path.startsWith(cfgPrefix)) return;
         menu.addItem((item) => {
@@ -6488,15 +6491,15 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
             const res = appendIgnorePattern(
               this.settings.ignorePatterns,
               abstractFile.path,
-              abstractFile instanceof import_obsidian5.TFolder
+              abstractFile instanceof import_obsidian6.TFolder
             );
             if (!res.added) {
-              new import_obsidian5.Notice(`E2EE Sync: "${res.pattern}" is already excluded.`, 3500);
+              new import_obsidian6.Notice(`E2EE Sync: "${res.pattern}" is already excluded.`, 3500);
               return;
             }
             this.settings.ignorePatterns = res.next;
             await this.saveSettings();
-            new import_obsidian5.Notice(`E2EE Sync: excluded "${res.pattern}" from sync.`, 4e3);
+            new import_obsidian6.Notice(`E2EE Sync: excluded "${res.pattern}" from sync.`, 4e3);
           });
         });
       })
@@ -6548,11 +6551,11 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
         this.settings.encryptionPassword = "";
       }
       await this.saveSettings();
-      new import_obsidian5.Notice("E2EE Sync: rotation cancelled \u2014 the previous password stays in force.", 8e3);
+      new import_obsidian6.Notice("E2EE Sync: rotation cancelled \u2014 the previous password stays in force.", 8e3);
       return;
     }
     this.updateStatus("syncing", "rotating encryption keys\u2026");
-    this.activeNotice = new import_obsidian5.Notice("E2EE Sync: rotating encryption keys\u2026", 0);
+    this.activeNotice = new import_obsidian6.Notice("E2EE Sync: rotating encryption keys\u2026", 0);
     try {
       await this.engine.rotatePassword(oldPassword, newPassword);
       this.updateStatus("synced");
@@ -6583,7 +6586,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
           resolve(value);
         }
       };
-      new class extends import_obsidian5.Modal {
+      new class extends import_obsidian6.Modal {
         constructor() {
           super(app);
         }
@@ -6620,23 +6623,23 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   // ------------------------------------------------------------- syncing
   requestManualSync() {
     if (!this.settings.serverUrl || !this.effectiveApiToken) {
-      new import_obsidian5.Notice("E2EE Sync: set the server URL and API token in the plugin settings first.", 6e3);
+      new import_obsidian6.Notice("E2EE Sync: set the server URL and API token in the plugin settings first.", 6e3);
       return;
     }
     if (!this.effectivePassword) {
       if (this.settings.rememberEncryptionPassword) {
-        new import_obsidian5.Notice("E2EE Sync: set your E2EE password in plugin settings first.", 6e3);
+        new import_obsidian6.Notice("E2EE Sync: set your E2EE password in plugin settings first.", 6e3);
       } else {
         this.promptForSessionPassword(true);
       }
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian5.Notice("E2EE Sync: sync already in progress.", 3500);
+      new import_obsidian6.Notice("E2EE Sync: sync already in progress.", 3500);
       return;
     }
     this.lastErrorNotice = "";
-    const notice = new import_obsidian5.Notice("E2EE Sync: syncing\u2026", 0);
+    const notice = new import_obsidian6.Notice("E2EE Sync: syncing\u2026", 0);
     this.activeNotice = notice;
     void this.runManualSyncWithNotice(notice);
   }
@@ -6671,7 +6674,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
     const notice = this.activeNotice;
     this.activeNotice = null;
     if (!notice) {
-      new import_obsidian5.Notice(message, durationMs);
+      new import_obsidian6.Notice(message, durationMs);
       return;
     }
     notice.setMessage(message);
@@ -6691,15 +6694,15 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   async runIntegrityCheck() {
     var _a2;
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
-      new import_obsidian5.Notice("E2EE Sync: configure the plugin before verifying integrity.", 6e3);
+      new import_obsidian6.Notice("E2EE Sync: configure the plugin before verifying integrity.", 6e3);
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      new import_obsidian6.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
       return;
     }
     this.lastErrorNotice = "";
-    this.activeNotice = new import_obsidian5.Notice("E2EE Sync: verifying vault integrity\u2026", 0);
+    this.activeNotice = new import_obsidian6.Notice("E2EE Sync: verifying vault integrity\u2026", 0);
     this.updateStatus("syncing", "verifying vault integrity\u2026");
     const report = await this.engine.verifyIntegrity();
     if (!report) {
@@ -6728,10 +6731,10 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
       async (repair) => {
         if (!repair) return;
         if (this.engine.isBusy) {
-          new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+          new import_obsidian6.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
           return;
         }
-        this.activeNotice = new import_obsidian5.Notice("E2EE Sync: repairing damaged files\u2026", 0);
+        this.activeNotice = new import_obsidian6.Notice("E2EE Sync: repairing damaged files\u2026", 0);
         this.updateStatus("syncing", "repairing\u2026");
         try {
           const { repaired, skipped } = await this.engine.repairPaths(issues);
@@ -6755,13 +6758,13 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   promptForSessionPassword(interactive = false) {
     if (this.settings.rememberEncryptionPassword) {
       if (interactive) {
-        new import_obsidian5.Notice("E2EE Sync: password persistence is enabled in settings.", 4e3);
+        new import_obsidian6.Notice("E2EE Sync: password persistence is enabled in settings.", 4e3);
       }
       return;
     }
     if (this.sessionPassword) {
       if (interactive) {
-        new import_obsidian5.Notice("E2EE Sync: session password is already unlocked.", 4e3);
+        new import_obsidian6.Notice("E2EE Sync: session password is already unlocked.", 4e3);
       }
       return;
     }
@@ -6769,13 +6772,13 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
       if (!password) {
         this.updateStatus("error", "E2EE password not entered (session-only mode)");
         if (interactive) {
-          new import_obsidian5.Notice("E2EE Sync: unlock cancelled \u2014 enter password to sync.", 4e3);
+          new import_obsidian6.Notice("E2EE Sync: unlock cancelled \u2014 enter password to sync.", 4e3);
         }
         void this.checkPendingRemoteChangesWhileLocked();
         return;
       }
       this.sessionPassword = password;
-      new import_obsidian5.Notice("E2EE Sync: session unlocked \u2014 starting sync\u2026", 3500);
+      new import_obsidian6.Notice("E2EE Sync: session unlocked \u2014 starting sync\u2026", 3500);
       this.setAutoSync(this.settings.autoSyncMinutes);
       this.engine.requestSync();
     }).open();
@@ -6787,15 +6790,15 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   async runRestoreFromServer() {
     var _a2;
     if (!this.settings.serverUrl || !this.effectiveApiToken || !this.effectivePassword) {
-      new import_obsidian5.Notice("E2EE Sync: configure the plugin before restoring.", 6e3);
+      new import_obsidian6.Notice("E2EE Sync: configure the plugin before restoring.", 6e3);
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      new import_obsidian6.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
       return;
     }
     this.lastErrorNotice = "";
-    this.activeNotice = new import_obsidian5.Notice("E2EE Sync: fetching server index\u2026", 0);
+    this.activeNotice = new import_obsidian6.Notice("E2EE Sync: fetching server index\u2026", 0);
     this.updateStatus("syncing", "preparing restore\u2026");
     let cancelled = false;
     const result = await this.engine.restoreFromServer(async (liveCount) => {
@@ -6807,7 +6810,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
         "Restore now"
       );
       if (ok) {
-        this.activeNotice = new import_obsidian5.Notice(`E2EE Sync: restoring ${liveCount} file(s)\u2026`, 0);
+        this.activeNotice = new import_obsidian6.Notice(`E2EE Sync: restoring ${liveCount} file(s)\u2026`, 0);
       } else {
         cancelled = true;
       }
@@ -6830,19 +6833,19 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   /** Fetch archived server snapshots for a note and open the picker modal. */
   async runRestoreNoteVersion(file) {
     if (!this.isConfigured()) {
-      new import_obsidian5.Notice("E2EE Sync: configure Server URL, API token, and E2EE password first.", 6e3);
+      new import_obsidian6.Notice("E2EE Sync: configure Server URL, API token, and E2EE password first.", 6e3);
       return;
     }
     if (this.engine.isBusy) {
-      new import_obsidian5.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
+      new import_obsidian6.Notice("E2EE Sync: another sync operation is already in progress.", 3500);
       return;
     }
-    const notice = new import_obsidian5.Notice(`E2EE Sync: loading version history for ${file.name}\u2026`, 0);
+    const notice = new import_obsidian6.Notice(`E2EE Sync: loading version history for ${file.name}\u2026`, 0);
     try {
       const versions = await this.engine.listRemoteVersions(file.path);
       notice.hide();
       new VersionHistoryModal(this.app, file.path, versions, async (versionId) => {
-        const restoreNotice = new import_obsidian5.Notice(`E2EE Sync: restoring ${file.name}\u2026`, 0);
+        const restoreNotice = new import_obsidian6.Notice(`E2EE Sync: restoring ${file.name}\u2026`, 0);
         try {
           await this.engine.restoreRemoteVersion(file.path, versionId);
           restoreNotice.setMessage(`E2EE Sync: restored "${file.path}".`);
@@ -6870,7 +6873,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
         } catch (e) {
         }
       }
-      new import_obsidian5.Notice(`E2EE Sync: moved ${deleted} conflict copy file(s) to trash.`, 4e3);
+      new import_obsidian6.Notice(`E2EE Sync: moved ${deleted} conflict copy file(s) to trash.`, 4e3);
     }).open();
   }
   /** (Re)install the periodic sync timer; minutes <= 0 disables it. */
@@ -6926,13 +6929,13 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
         } else if (result.action === "restore") {
           await this.runRestoreFromServer();
         } else {
-          new import_obsidian5.Notice("E2EE Sync: setup saved.", 3500);
+          new import_obsidian6.Notice("E2EE Sync: setup saved.", 3500);
         }
       },
       async () => {
         this.settings.onboardingCompleted = true;
         await this.saveSettings();
-        new import_obsidian5.Notice("E2EE Sync: you can open the setup wizard anytime from Settings or the Command Palette.", 4e3);
+        new import_obsidian6.Notice("E2EE Sync: you can open the setup wizard anytime from Settings or the Command Palette.", 4e3);
       }
     ).open();
   }
@@ -6943,22 +6946,22 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
   onLayoutReady() {
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof import_obsidian5.TFile) this.engine.onLocalCreated(file.path);
+        if (file instanceof import_obsidian6.TFile) this.engine.onLocalCreated(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
-        if (file instanceof import_obsidian5.TFile) this.engine.onLocalModified(file.path);
+        if (file instanceof import_obsidian6.TFile) this.engine.onLocalModified(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file instanceof import_obsidian5.TFile) this.engine.onLocalDeleted(file.path);
+        if (file instanceof import_obsidian6.TFile) this.engine.onLocalDeleted(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof import_obsidian5.TFile) this.engine.onLocalRenamed(oldPath, file.path);
+        if (file instanceof import_obsidian6.TFile) this.engine.onLocalRenamed(oldPath, file.path);
       })
     );
     if (shouldShowFirstRunWizard(this.settings)) {
@@ -7039,7 +7042,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
     };
     const tooltip = message ? `E2EE Sync: ${message}` : status === "synced" && syncedTime ? `E2EE Sync: last synced at ${syncedTime}` : this.lastErrorSummary && status !== "syncing" ? `E2EE Sync: ${labels[status]} (last error: ${this.lastErrorSummary})` : `E2EE Sync: ${labels[status]}`;
     if (this.ribbonEl) {
-      (0, import_obsidian5.setIcon)(this.ribbonEl, icons[status]);
+      (0, import_obsidian6.setIcon)(this.ribbonEl, icons[status]);
       this.ribbonEl.className = `clickable-icon ribbon-clickable e2ee-ribbon-${status}`;
       this.ribbonEl.setAttribute("aria-label", tooltip);
       this.ribbonEl.setAttribute("title", tooltip);
@@ -7052,7 +7055,7 @@ var E2eeSyncPlugin = class extends import_obsidian5.Plugin {
     }
     if ((status === "error" || status === "offline") && message && !this.activeNotice && message !== this.lastErrorNotice) {
       this.lastErrorNotice = message;
-      new import_obsidian5.Notice(`E2EE Sync: ${message}`, 7e3);
+      new import_obsidian6.Notice(`E2EE Sync: ${message}`, 7e3);
     }
     for (const listener of this.statusListeners) {
       listener(status);
