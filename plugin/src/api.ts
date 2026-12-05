@@ -278,18 +278,19 @@ export class SyncApi {
 
   // ------------------------------------------------ chunked transport (v3)
 
-  /** Begin a resumable chunked upload; returns the staging upload id. */
+  /** Begin a resumable chunked upload; returns the staging upload id (and any server-reused chunk indices). */
   async beginUpload(request: {
     path: string;
     totalBytes: number;
     chunkCount: number;
     fileManifest: string; // 64-hex SHA-256 over the plaintext chunk hashes
-  }): Promise<{ uploadId: string }> {
+    reuse?: Record<string, string>; // BK-6: partIndex -> expected ciphertext SHA-256
+  }): Promise<{ uploadId: string; reused?: number[] }> {
     const response = await this.request('POST', this.buildUrl('/api/upload/begin'), {
       body: new TextEncoder().encode(JSON.stringify(request)).buffer as ArrayBuffer,
       headers: { 'Content-Type': 'application/json' },
     });
-    return this.parseJson<{ uploadId: string }>(response);
+    return this.parseJson<{ uploadId: string; reused?: number[] }>(response);
   }
 
   /**

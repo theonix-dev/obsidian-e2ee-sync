@@ -306,6 +306,44 @@ async function run() {
     'v2 packet after v3 history -> refusal',
   );
 
+  console.log('[10] v4 content-addressed chunked format (BK-6)');
+  {
+    const c1 = new Uint8Array([1, 2, 3, 4, 5]);
+    const c2 = new Uint8Array([6, 7, 8, 9, 10]);
+    const h1 = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', c1));
+    const h2 = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', c2));
+    const mConcat = new Uint8Array(64);
+    mConcat.set(h1, 0);
+    mConcat.set(h2, 32);
+    const v4Manifest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', mConcat));
+
+    const p0 = await manager.encryptManifestV4([h1, h2], salt, path, 9, v4Manifest);
+    const p1 = await manager.encryptChunkV4(c1.buffer, salt, path, h1);
+    const p2 = await manager.encryptChunkV4(c2.buffer, salt, path, h2);
+    const v4Blob = new Uint8Array(p0.byteLength + p1.byteLength + p2.byteLength);
+    v4Blob.set(new Uint8Array(p0), 0);
+    v4Blob.set(new Uint8Array(p1), p0.byteLength);
+    v4Blob.set(new Uint8Array(p2), p0.byteLength + p1.byteLength);
+
+    const peeked = crypto.peekV3(v4Blob);
+    equal(peeked?.version, 9, 'peekV3 reads v4 manifest version');
+    const dec = await manager.decryptChunked(v4Blob.buffer, path, v4Manifest);
+    equal(dec.version, 9, 'v4 round-trip preserves version');
+    equal(dec.chunkCount, 2, 'v4 round-trip preserves chunk count');
+    ok(crypto.bytesEqual(new Uint8Array(dec.plaintext), new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])), 'v4 round-trip plaintext matches');
+
+    // Swapped order of chunks must fail AAD/hash check.
+    const swapped = new Uint8Array(p0.byteLength + p2.byteLength + p1.byteLength);
+    swapped.set(new Uint8Array(p0), 0);
+    swapped.set(new Uint8Array(p2), p0.byteLength);
+    swapped.set(new Uint8Array(p1), p0.byteLength + p2.byteLength);
+    await throws(
+      () => manager.decryptChunked(swapped.buffer, path, v4Manifest),
+      'reordered v4 chunks fail authentication',
+      /Decryption failed/,
+    );
+  }
+
   finish('crypto.spec');
 }
 

@@ -64,12 +64,16 @@ const PACKET_V2 = 0x02;
 const PACKET_V2_BYTES = 1 + SALT_BYTES + IV_BYTES + 16;
 /** Version byte introduced with keyId / version counter / chunking (v3). */
 const PACKET_V3 = 0x03;
+/** Version byte for content-addressed reusable chunked uploads (v4, BK-6). */
+const PACKET_V4 = 0x04;
 export const V3_HEADER_BYTES =
   1 + KEY_ID_BYTES + SALT_BYTES + IV_BYTES + VERSION_BYTES + CT_LEN_BYTES + CHUNK_INDEX_BYTES;
 /** v3 packet: header + empty plaintext + tag. */
 export const MIN_V3_BYTES = V3_HEADER_BYTES + 16;
 /** chunkIndex value marking a whole-file (non-chunked) packet. */
 export const CHUNK_INDEX_SINGLE = 0xffffffff;
+/** chunkIndex value marking a v4 manifest header packet (BK-6). */
+export const CHUNK_INDEX_MANIFEST = 0xfffffffe;
 /** Largest per-file version counter the wire format can carry safely in JS. */
 export const MAX_VERSION = Number.MAX_SAFE_INTEGER;
 
@@ -139,6 +143,64 @@ function aadV3(
   dv.setUint32(o, chunkIndex >>> 0, false);
   o += CHUNK_INDEX_BYTES;
   if (fileManifest) aad.set(fileManifest, o);
+  return aad.buffer as ArrayBuffer;
+}
+
+/**
+ * v4 data-chunk AAD (BK-6): binds ciphertext to keyId, canonical path, ctLen,
+ * and the chunk's own plaintext SHA-256 hash — independent of file version or
+ * chunk position so unchanged chunks can be reused verbatim server-side.
+ */
+function aadV4Chunk(
+  path: string,
+  keyId: Uint8Array,
+  ctLen: number,
+  plainHash: Uint8Array,
+): ArrayBuffer {
+  const p = encoder.encode(path.normalize('NFC'));
+  const aad = new Uint8Array(1 + KEY_ID_BYTES + p.length + CT_LEN_BYTES + MANIFEST_BYTES);
+  let o = 0;
+  aad[o++] = PACKET_V4;
+  aad.set(keyId, o);
+  o += KEY_ID_BYTES;
+  aad.set(p, o);
+  o += p.length;
+  const dv = new DataView(aad.buffer);
+  dv.setUint32(o, ctLen, false);
+  o += CT_LEN_BYTES;
+  aad.set(plainHash, o);
+  return aad.buffer as ArrayBuffer;
+}
+
+/**
+ * v4 manifest-packet AAD (BK-6): binds the ordered list of chunk plaintext
+ * hashes to keyId, canonical path, per-file version counter, and fileManifest.
+ */
+function aadV4Manifest(
+  path: string,
+  keyId: Uint8Array,
+  version: number,
+  ctLen: number,
+  fileManifest: Uint8Array,
+): ArrayBuffer {
+  const p = encoder.encode(path.normalize('NFC'));
+  const aad = new Uint8Array(
+    1 + KEY_ID_BYTES + p.length + VERSION_BYTES + CT_LEN_BYTES + CHUNK_INDEX_BYTES + MANIFEST_BYTES,
+  );
+  let o = 0;
+  aad[o++] = PACKET_V4;
+  aad.set(keyId, o);
+  o += KEY_ID_BYTES;
+  aad.set(p, o);
+  o += p.length;
+  const dv = new DataView(aad.buffer);
+  writeU64BE(dv, o, version);
+  o += VERSION_BYTES;
+  dv.setUint32(o, ctLen, false);
+  o += CT_LEN_BYTES;
+  dv.setUint32(o, CHUNK_INDEX_MANIFEST, false);
+  o += CHUNK_INDEX_BYTES;
+  aad.set(fileManifest, o);
   return aad.buffer as ArrayBuffer;
 }
 
@@ -274,7 +336,7 @@ export interface DecryptedPacket extends PacketMeta {
 /** Unauthenticated header peek — for cheap "foreign key?" checks. Never trusted. */
 export function peekV3(packet: ArrayBuffer | Uint8Array): PacketMeta | null {
   const bytes = packet instanceof Uint8Array ? packet : new Uint8Array(packet);
-  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V3) return null;
+  if (bytes.length < MIN_V3_BYTES || (bytes[0] !== PACKET_V3 && bytes[0] !== PACKET_V4)) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const keyId = toHex(bytes.subarray(1, 1 + KEY_ID_BYTES));
   const version = readU64BE(dv, 1 + KEY_ID_BYTES + SALT_BYTES + IV_BYTES);
@@ -369,6 +431,89 @@ export async function encryptChunk(
     throw new CryptoError('fileManifest must be exactly 32 bytes.');
   }
   return sealV3(plaintextChunk, key, keyId, salt, path, version, chunkIndex, fileManifest);
+}
+
+/** Assemble a v4 packet (same 53-byte header layout as v3, version byte 0x04). */
+async function sealV4(
+  pt: Uint8Array,
+  key: CryptoKey,
+  keyId: Uint8Array,
+  salt: Uint8Array,
+  version: number,
+  chunkIndex: number,
+  aad: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const iv = window.crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const ctLen = pt.length;
+  const ciphertext = new Uint8Array(
+    await subtle().encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      key,
+      pt as Uint8Array<ArrayBuffer>,
+    ),
+  );
+  const packet = new Uint8Array(V3_HEADER_BYTES + ciphertext.length);
+  const dv = new DataView(packet.buffer);
+  packet[0] = PACKET_V4;
+  packet.set(keyId, 1);
+  packet.set(salt, 1 + KEY_ID_BYTES);
+  packet.set(iv, 1 + KEY_ID_BYTES + SALT_BYTES);
+  const verOff = 1 + KEY_ID_BYTES + SALT_BYTES + IV_BYTES;
+  writeU64BE(dv, verOff, version);
+  dv.setUint32(verOff + VERSION_BYTES, ctLen, false);
+  dv.setUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, chunkIndex >>> 0, false);
+  packet.set(ciphertext, V3_HEADER_BYTES);
+  return packet.buffer as ArrayBuffer;
+}
+
+/** BK-6: encrypt one content-addressed reusable data chunk (v4). */
+export async function encryptChunkV4(
+  plaintextChunk: ArrayBuffer,
+  key: CryptoKey,
+  keyId: Uint8Array,
+  salt: Uint8Array,
+  path: string,
+  plainHash: Uint8Array,
+): Promise<ArrayBuffer> {
+  if (salt.length !== SALT_BYTES) throw new CryptoError(`Salt must be exactly ${SALT_BYTES} bytes.`);
+  if (plainHash.length !== MANIFEST_BYTES) throw new CryptoError('plainHash must be exactly 32 bytes.');
+  const pt = new Uint8Array(plaintextChunk);
+  return sealV4(pt, key, keyId, salt, 0, 0, aadV4Chunk(path, keyId, pt.length, plainHash));
+}
+
+/** BK-6: encrypt the v4 manifest packet (always fresh per upload, carries version + chunk plain hashes). */
+export async function encryptManifestV4(
+  chunkPlainHashes: Uint8Array[],
+  key: CryptoKey,
+  keyId: Uint8Array,
+  salt: Uint8Array,
+  path: string,
+  version: number,
+  fileManifest: Uint8Array,
+): Promise<ArrayBuffer> {
+  if (salt.length !== SALT_BYTES) throw new CryptoError(`Salt must be exactly ${SALT_BYTES} bytes.`);
+  if (fileManifest.length !== MANIFEST_BYTES) throw new CryptoError('fileManifest must be exactly 32 bytes.');
+  const ver = assertVersionRange(version);
+  const payload = new Uint8Array(VERSION_BYTES + 4 + MANIFEST_BYTES + chunkPlainHashes.length * MANIFEST_BYTES);
+  const dv = new DataView(payload.buffer);
+  writeU64BE(dv, 0, ver);
+  dv.setUint32(VERSION_BYTES, chunkPlainHashes.length, false);
+  payload.set(fileManifest, VERSION_BYTES + 4);
+  let off = VERSION_BYTES + 4 + MANIFEST_BYTES;
+  for (const h of chunkPlainHashes) {
+    if (h.length !== MANIFEST_BYTES) throw new CryptoError('Chunk hash must be 32 bytes.');
+    payload.set(h, off);
+    off += MANIFEST_BYTES;
+  }
+  return sealV4(
+    payload,
+    key,
+    keyId,
+    salt,
+    ver,
+    CHUNK_INDEX_MANIFEST,
+    aadV4Manifest(path, keyId, ver, payload.length, fileManifest),
+  );
 }
 
 async function decryptAttempt(
@@ -519,7 +664,11 @@ export async function decryptChunked(
     throw new CryptoError('fileManifest must be exactly 32 bytes.');
   }
   const bytes = new Uint8Array(blob);
-  if (bytes.length === 0 || bytes[0] !== PACKET_V3) {
+  if (bytes.length === 0) throw foreignOrCorrupt(path);
+  if (bytes[0] === PACKET_V4) {
+    return decryptChunkedV4(bytes, keyForSalt, path, fileManifest);
+  }
+  if (bytes[0] !== PACKET_V3) {
     throw foreignOrCorrupt(path);
   }
   const chunks: ArrayBuffer[] = [];
@@ -580,6 +729,127 @@ export async function decryptChunked(
   return { plaintext: out.buffer as ArrayBuffer, keyId, version, chunkCount: chunks.length };
 }
 
+/** BK-6: decrypt a v4 chunked blob (manifest packet followed by K reusable data chunks). */
+async function decryptChunkedV4(
+  bytes: Uint8Array,
+  keyForSalt: (salt: Uint8Array) => Promise<CryptoKey>,
+  path: string,
+  fileManifest: Uint8Array,
+): Promise<DecryptedChunked> {
+  if (bytes.length < MIN_V3_BYTES || bytes[0] !== PACKET_V4) {
+    throw foreignOrCorrupt(path);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hdrKeyId = bytes.slice(1, 1 + KEY_ID_BYTES);
+  const salt = bytes.slice(1 + KEY_ID_BYTES, 1 + KEY_ID_BYTES + SALT_BYTES);
+  const ivOff = 1 + KEY_ID_BYTES + SALT_BYTES;
+  const iv = copyBuffer(bytes.slice(ivOff, ivOff + IV_BYTES));
+  const verOff = ivOff + IV_BYTES;
+  const version = readU64BE(dv, verOff);
+  const ctLen = dv.getUint32(verOff + VERSION_BYTES, false);
+  const chunkIndex = dv.getUint32(verOff + VERSION_BYTES + CT_LEN_BYTES, false);
+  const ctEnd = V3_HEADER_BYTES + ctLen + 16;
+  if (
+    chunkIndex !== CHUNK_INDEX_MANIFEST ||
+    ctEnd > bytes.length ||
+    !Number.isFinite(version) ||
+    version < 1 ||
+    version > MAX_VERSION
+  ) {
+    throw foreignOrCorrupt(path);
+  }
+
+  const key = await keyForSalt(salt);
+  let manifestPlain: ArrayBuffer;
+  try {
+    manifestPlain = await subtle().decrypt(
+      {
+        name: 'AES-GCM',
+        iv,
+        additionalData: aadV4Manifest(path, hdrKeyId, version, ctLen, fileManifest),
+      },
+      key,
+      copyBuffer(bytes.subarray(V3_HEADER_BYTES, ctEnd)),
+    );
+  } catch {
+    throw foreignOrCorrupt(path);
+  }
+
+  const mp = new Uint8Array(manifestPlain);
+  if (mp.length < VERSION_BYTES + 4 + MANIFEST_BYTES) throw foreignOrCorrupt(path);
+  const mdv = new DataView(mp.buffer, mp.byteOffset, mp.byteLength);
+  const mVer = readU64BE(mdv, 0);
+  const chunkCount = mdv.getUint32(VERSION_BYTES, false);
+  const mManifest = mp.subarray(VERSION_BYTES + 4, VERSION_BYTES + 4 + MANIFEST_BYTES);
+  if (
+    mVer !== version ||
+    chunkCount < 1 ||
+    !bytesEqual(mManifest, fileManifest) ||
+    mp.length !== VERSION_BYTES + 4 + MANIFEST_BYTES + chunkCount * MANIFEST_BYTES
+  ) {
+    throw foreignOrCorrupt(path);
+  }
+
+  const hashConcat = mp.subarray(VERSION_BYTES + 4 + MANIFEST_BYTES);
+  const computedManifest = new Uint8Array(await subtle().digest('SHA-256', copyBuffer(hashConcat)));
+  if (!bytesEqual(computedManifest, fileManifest)) {
+    throw foreignOrCorrupt(path);
+  }
+
+  const keyId = toHex(hdrKeyId);
+  const chunks: ArrayBuffer[] = [];
+  let offset = ctEnd;
+  for (let i = 0; i < chunkCount; i++) {
+    if (bytes.length - offset < MIN_V3_BYTES || bytes[offset] !== PACKET_V4) {
+      throw foreignOrCorrupt(path);
+    }
+    const cKeyId = bytes.slice(offset + 1, offset + 1 + KEY_ID_BYTES);
+    if (toHex(cKeyId) !== keyId) throw foreignOrCorrupt(path);
+    const cSalt = bytes.slice(offset + 1 + KEY_ID_BYTES, offset + 1 + KEY_ID_BYTES + SALT_BYTES);
+    const cIvOff = offset + 1 + KEY_ID_BYTES + SALT_BYTES;
+    const cIv = copyBuffer(bytes.slice(cIvOff, cIvOff + IV_BYTES));
+    const cVerOff = cIvOff + IV_BYTES;
+    const cCtLen = dv.getUint32(cVerOff + VERSION_BYTES, false);
+    const cIdx = dv.getUint32(cVerOff + VERSION_BYTES + CT_LEN_BYTES, false);
+    const cStart = offset + V3_HEADER_BYTES;
+    const cEnd = cStart + cCtLen + 16;
+    if (cIdx === CHUNK_INDEX_MANIFEST || cEnd > bytes.length) throw foreignOrCorrupt(path);
+
+    const expectedPlainHash = hashConcat.subarray(i * MANIFEST_BYTES, (i + 1) * MANIFEST_BYTES);
+    const cKey = await keyForSalt(cSalt);
+    let pt: ArrayBuffer;
+    try {
+      pt = await subtle().decrypt(
+        {
+          name: 'AES-GCM',
+          iv: cIv,
+          additionalData: aadV4Chunk(path, cKeyId, cCtLen, expectedPlainHash),
+        },
+        cKey,
+        copyBuffer(bytes.subarray(cStart, cEnd)),
+      );
+    } catch {
+      throw foreignOrCorrupt(path);
+    }
+    const actualPlainHash = new Uint8Array(await subtle().digest('SHA-256', pt));
+    if (!bytesEqual(actualPlainHash, expectedPlainHash)) {
+      throw foreignOrCorrupt(path);
+    }
+    chunks.push(pt);
+    offset = cEnd;
+  }
+  if (offset !== bytes.length) throw foreignOrCorrupt(path);
+
+  const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) {
+    out.set(new Uint8Array(c), o);
+    o += c.byteLength;
+  }
+  return { plaintext: out.buffer as ArrayBuffer, keyId, version, chunkCount };
+}
+
 /**
  * Session-scoped facade that caches one KeyMaterial per distinct salt (in
  * practice: one, the deterministic vault salt). When `expectedSalt` is set
@@ -626,6 +896,27 @@ export class CryptoManager {
   ): Promise<ArrayBuffer> {
     const km = await this.keyMaterial(salt);
     return encryptChunk(plaintextChunk, km.key, km.keyId, salt, path, version, chunkIndex, fileManifest);
+  }
+
+  async encryptChunkV4(
+    plaintextChunk: ArrayBuffer,
+    salt: Uint8Array,
+    path: string,
+    plainHash: Uint8Array,
+  ): Promise<ArrayBuffer> {
+    const km = await this.keyMaterial(salt);
+    return encryptChunkV4(plaintextChunk, km.key, km.keyId, salt, path, plainHash);
+  }
+
+  async encryptManifestV4(
+    chunkPlainHashes: Uint8Array[],
+    salt: Uint8Array,
+    path: string,
+    version: number,
+    fileManifest: Uint8Array,
+  ): Promise<ArrayBuffer> {
+    const km = await this.keyMaterial(salt);
+    return encryptManifestV4(chunkPlainHashes, km.key, km.keyId, salt, path, version, fileManifest);
   }
 
   async decrypt(packet: ArrayBuffer, path: string): Promise<DecryptedPacket> {

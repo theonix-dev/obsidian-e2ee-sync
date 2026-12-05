@@ -141,16 +141,34 @@ class FakeServer {
 
   async beginUpload(request) {
     const uploadId = `upload-${String(++this.uploadSeq).padStart(6, '0')}`;
+    const parts = new Map();
+    const reused = [];
+    if (request.reuse && this.chunkMaps?.has(request.path)) {
+      const live = this.files.get(request.path)?.bytes;
+      const map = this.chunkMaps.get(request.path);
+      if (live && map) {
+        for (const [idxStr, expectedHash] of Object.entries(request.reuse)) {
+          const idx = Number(idxStr);
+          const loc = map.get(expectedHash);
+          if (loc) {
+            const slice = live.slice(loc.offset, loc.offset + loc.length);
+            parts.set(idx, slice);
+            reused.push(idx);
+          }
+        }
+      }
+    }
     this.staging.set(uploadId, {
       path: request.path,
       chunkCount: request.chunkCount,
       manifest: request.fileManifest,
-      parts: new Map(),
+      parts,
     });
-    return { uploadId };
+    return { uploadId, reused };
   }
 
   async uploadChunk(uploadId, n, chunk, chunkHash) {
+    this.uploadChunkCalls = (this.uploadChunkCalls ?? 0) + 1;
     const st = this.staging.get(uploadId);
     if (!st) throw new engine.ApiError('Unknown uploadId.', 404);
     const bytes = new Uint8Array(chunk);
@@ -172,11 +190,16 @@ class FakeServer {
     const ordered = [...st.parts.keys()].sort((a, b) => a - b);
     const total = ordered.reduce((n2, k) => n2 + st.parts.get(k).length, 0);
     const blob = new Uint8Array(total);
+    const chunkMap = new Map();
     let o = 0;
     for (const k of ordered) {
-      blob.set(st.parts.get(k), o);
-      o += st.parts.get(k).length;
+      const partBytes = st.parts.get(k);
+      blob.set(partBytes, o);
+      chunkMap.set(await this.sha256Hex(partBytes), { offset: o, length: partBytes.length });
+      o += partBytes.length;
     }
+    if (!this.chunkMaps) this.chunkMaps = new Map();
+    this.chunkMaps.set(st.path, chunkMap);
     this.staging.delete(uploadId);
     const entry = {
       mtime: meta.clientMtime,
@@ -771,11 +794,13 @@ async function run() {
     ok(base.length <= 2048, 'chunk hashes respect the journal cap');
 
     // Small edit -> re-push: most chunk hashes must survive (delta readiness).
-    await a.vault.modifyBinary(a.vault.getAbstractFileByPath('media/huge.bin'), (() => {
+    server.uploadChunkCalls = 0;
+    const modifiedBig = (() => {
       const copy = big.slice();
       copy[Math.floor(copy.length / 2)] ^= 0xff;
-      return copy.buffer;
-    })());
+      return copy;
+    })();
+    await a.vault.modifyBinary(a.vault.getAbstractFileByPath('media/huge.bin'), modifiedBig.buffer);
     await sync(a, 're-push after a 1-byte edit');
     const next = a.journal['media/huge.bin']?.baseChunkHashes;
     ok(Array.isArray(next) && next.length > 0, 're-push refreshes the baseline');
@@ -784,6 +809,15 @@ async function run() {
     ok(kept >= next.length * 0.9,
       `>=90% of chunks unchanged after a 1-byte edit (${kept}/${next.length})`);
     ok(kept < next.length, 'at least one chunk actually changed');
+    ok(server.uploadChunkCalls > 0 && server.uploadChunkCalls <= 5,
+      `BK-6 true delta upload sent only ${server.uploadChunkCalls} parts (manifest + changed chunk) instead of ${next.length + 1}`);
+
+    // Second device B pulls and decrypts the delta-reassembled v4 blob.
+    const b = makeDevice('B', new FakeVault(), server);
+    await sync(b, 'B pulls delta-reassembled v4 file');
+    const bBytes = new Uint8Array(await b.vault.readBinary(b.vault.getAbstractFileByPath('media/huge.bin')));
+    ok(bBytes.length === modifiedBig.length && bBytes[Math.floor(bBytes.length / 2)] === modifiedBig[Math.floor(modifiedBig.length / 2)],
+      'B decrypts the server-reassembled v4 delta blob identically');
 
     // Single-shot uploads carry no baseline.
     await a.vault.createBinary('small.md', utf8('# small\n'));

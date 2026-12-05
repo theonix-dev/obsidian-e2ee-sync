@@ -1212,6 +1212,51 @@ async function run() {
 
         const futureDelta = await (await mvApi(tokWork, 'GET', `/api/changes?since=${delta.cursor + 10}`)).json();
         ok(futureDelta.reset === true && futureDelta.files && futureDelta.files['new.md'], 'ahead cursor triggers reset: true with full files');
+
+        console.log('\n[17] server-side chunk reuse (BK-6)');
+        const partA = Buffer.from('chunk-A-unchanged');
+        const partB = Buffer.from('chunk-B-initial');
+        const partB2 = Buffer.from('chunk-B-updated');
+        const mf1 = sha256Hex(Buffer.concat([partA, partB]));
+        const b1Res = await (await mvApi(tokWork, 'POST', '/api/upload/begin', {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: 'chunked.bin', totalBytes: 1024, chunkCount: 2, fileManifest: mf1 }),
+        })).json();
+        await mvApi(tokWork, 'PUT', `/api/upload/chunk?uploadId=${b1Res.uploadId}&n=0`, {
+          headers: { 'X-Chunk-Hash': sha256Hex(partA) },
+          body: partA,
+        });
+        await mvApi(tokWork, 'PUT', `/api/upload/chunk?uploadId=${b1Res.uploadId}&n=1`, {
+          headers: { 'X-Chunk-Hash': sha256Hex(partB) },
+          body: partB,
+        });
+        await mvApi(tokWork, 'POST', `/api/upload/commit?uploadId=${b1Res.uploadId}`, {
+          headers: { 'X-Key-Id': '0123456789abcdef', 'X-File-Version': '1' },
+        });
+
+        // Second upload reuses part 0 (partA) and uploads only part 1 (partB2).
+        const mf2 = sha256Hex(Buffer.concat([partA, partB2]));
+        const b2Res = await (await mvApi(tokWork, 'POST', '/api/upload/begin', {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: 'chunked.bin',
+            totalBytes: 1024,
+            chunkCount: 2,
+            fileManifest: mf2,
+            reuse: { 0: sha256Hex(partA), 1: sha256Hex(Buffer.from('nonexistent')) },
+          }),
+        })).json();
+        ok(Array.isArray(b2Res.reused) && b2Res.reused.length === 1 && b2Res.reused[0] === 0, 'server reuses matching chunk 0 and ignores non-matching chunk 1');
+        await mvApi(tokWork, 'PUT', `/api/upload/chunk?uploadId=${b2Res.uploadId}&n=1`, {
+          headers: { 'X-Chunk-Hash': sha256Hex(partB2) },
+          body: partB2,
+        });
+        const commit2 = await mvApi(tokWork, 'POST', `/api/upload/commit?uploadId=${b2Res.uploadId}`, {
+          headers: { 'X-Key-Id': '0123456789abcdef', 'X-File-Version': '2' },
+        });
+        ok(commit2.ok, 'commit after chunk reuse succeeds');
+        const dlChunked = Buffer.from(await (await mvApi(tokWork, 'GET', '/api/download?path=chunked.bin')).arrayBuffer());
+        ok(dlChunked.equals(Buffer.concat([partA, partB2])), 'reassembled blob equals reused partA + new partB2');
       } finally {
         mvChild.kill('SIGKILL');
         fs.rmSync(mvDir, { recursive: true, force: true });

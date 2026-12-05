@@ -116,6 +116,7 @@ function createVaultStore(name, rootDir) {
     filesDir: path.join(rootDir, 'files'),
     stagingDir: path.join(rootDir, 'staging'),
     versionsDir: path.join(rootDir, 'versions'),
+    chunkMapsDir: path.join(rootDir, 'chunkmaps'),
     metaPath: path.join(rootDir, 'meta.json'),
     indexPath: path.join(rootDir, 'index.json'),
     meta: { vaultId: '', cursorFloor: 0 },
@@ -378,6 +379,7 @@ async function cleanupTmpFiles(vault) {
 async function loadState(vault) {
   await fsp.mkdir(vault.filesDir, { recursive: true, mode: 0o700 });
   await fsp.mkdir(vault.stagingDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(vault.chunkMapsDir, { recursive: true, mode: 0o700 });
 
   try {
     vault.meta = JSON.parse(await fsp.readFile(vault.metaPath, 'utf8'));
@@ -561,6 +563,7 @@ async function handleUpload(req, res, url, vault) {
   };
   await withPathLock(`${vault.name}:${clientPath}`, async () => {
     await archiveCurrentVersion(vault, clientPath, target);
+    await deleteChunkMap(vault, clientPath);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.rename(tmp, target); // atomic publish
     vault.cursor += 1;
@@ -571,7 +574,29 @@ async function handleUpload(req, res, url, vault) {
   sendJson(res, 200, { path: clientPath, ...entry });
 }
 
-// ------------------------------------------------- chunked transport (v3) --
+// ------------------------------------------------- chunked transport (v3/v4) --
+
+function chunkMapPath(vault, clientPath) {
+  const key = crypto.createHash('sha256').update(clientPath, 'utf8').digest('hex');
+  return path.join(vault.chunkMapsDir, `${key}.json`);
+}
+
+async function readChunkMap(vault, clientPath) {
+  try {
+    const data = JSON.parse(await fsp.readFile(chunkMapPath(vault, clientPath), 'utf8'));
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeChunkMap(vault, clientPath, parts) {
+  await writeJsonAtomic(chunkMapPath(vault, clientPath), parts);
+}
+
+async function deleteChunkMap(vault, clientPath) {
+  await fsp.unlink(chunkMapPath(vault, clientPath)).catch(() => {});
+}
 
 async function handleUploadBegin(req, res, vault) {
   const body = await readJsonBody(req);
@@ -603,7 +628,52 @@ async function handleUploadBegin(req, res, vault) {
   };
   await writeJsonAtomic(path.join(dir, 'meta.json'), record);
   vault.staging.set(uploadId, record);
-  sendJson(res, 200, { uploadId });
+
+  // BK-6: server-side chunk reuse from the current live blob when requested.
+  const reused = [];
+  const reuseReq = body.reuse && typeof body.reuse === 'object' && !Array.isArray(body.reuse) ? body.reuse : null;
+  if (reuseReq && Object.keys(reuseReq).length > 0) {
+    await withPathLock(`${vault.name}:${clientPath}`, async () => {
+      const map = await readChunkMap(vault, clientPath);
+      if (map.length === 0) return;
+      const byHash = new Map();
+      for (const item of map) {
+        if (item && typeof item.hash === 'string' && Number.isFinite(item.offset) && Number.isFinite(item.length)) {
+          byHash.set(item.hash, item);
+        }
+      }
+      const liveTarget = path.join(vault.filesDir, ...clientPath.split('/'));
+      let fh;
+      try {
+        fh = await fsp.open(liveTarget, 'r');
+      } catch {
+        return;
+      }
+      try {
+        for (const [idxStr, expectedHash] of Object.entries(reuseReq)) {
+          const idx = Number(idxStr);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= chunkCount) continue;
+          if (typeof expectedHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedHash)) continue;
+          const loc = byHash.get(expectedHash);
+          if (!loc || loc.length <= 0 || loc.length > MAX_BODY_BYTES) continue;
+          const buf = Buffer.allocUnsafe(loc.length);
+          const { bytesRead } = await fh.read(buf, 0, loc.length, loc.offset);
+          if (bytesRead !== loc.length) continue;
+          const actualHash = crypto.createHash('sha256').update(buf).digest('hex');
+          if (actualHash !== expectedHash) continue;
+          const tmpPart = path.join(dir, `${idx}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+          await fsp.writeFile(tmpPart, buf, { mode: 0o600 });
+          await fsp.rename(tmpPart, path.join(dir, `${idx}.part`));
+          reused.push(idx);
+        }
+      } finally {
+        await fh.close();
+      }
+    });
+    reused.sort((a, b) => a - b);
+  }
+
+  sendJson(res, 200, { uploadId, reused });
 }
 
 async function handleUploadChunk(req, res, url, vault) {
@@ -680,19 +750,29 @@ async function handleUploadCommit(req, res, url, vault) {
 
   let totalSize = 0;
   let blobHash = '';
+  const partMap = [];
   await withPathLock(`${vault.name}:${record.path}`, async () => {
     // Concatenate parts into one blob under the path lock, hashing on the way.
     const hasher = crypto.createHash('sha256');
     const out = fs.createWriteStream(tmp, { mode: 0o600 });
+    let offset = 0;
     try {
       for (let i = 0; i < record.chunkCount; i++) {
+        const partHasher = crypto.createHash('sha256');
+        let partLen = 0;
         await new Promise((resolve, reject) => {
           const rs = fs.createReadStream(path.join(dir, `${i}.part`));
-          rs.on('data', (c) => hasher.update(c));
+          rs.on('data', (c) => {
+            hasher.update(c);
+            partHasher.update(c);
+            partLen += c.length;
+          });
           rs.on('error', reject);
           rs.on('end', resolve);
           rs.pipe(out, { end: false });
         });
+        partMap.push({ offset, length: partLen, hash: partHasher.digest('hex') });
+        offset += partLen;
       }
       await new Promise((resolve, reject) => {
         out.on('error', reject);
@@ -712,6 +792,7 @@ async function handleUploadCommit(req, res, url, vault) {
     await archiveCurrentVersion(vault, record.path, target);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.rename(tmp, target); // atomic publish
+    await writeChunkMap(vault, record.path, partMap);
     vault.cursor += 1;
     vault.index.set(record.path, {
       mtime: clampClientMtime(rawMtime),
@@ -780,6 +861,7 @@ async function handleDelete(req, res, url, vault) {
     const tombstone = { mtime: Date.now(), size: 0, hash: '', deleted: true, keyId: '', ver: 0, manifest: '' };
     await withPathLock(`${vault.name}:${clientPath}`, async () => {
       await archiveCurrentVersion(vault, clientPath, target);
+      await deleteChunkMap(vault, clientPath);
       try {
         await fsp.unlink(target);
       } catch (err) {
@@ -831,6 +913,7 @@ async function handleRestoreVersion(req, res, url, vault) {
   let restoredEntry;
   await withPathLock(`${vault.name}:${clientPath}`, async () => {
     await archiveCurrentVersion(vault, clientPath, target);
+    await deleteChunkMap(vault, clientPath);
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.copyFile(blobSrc, tmp);
     await fsp.rename(tmp, target);

@@ -75,6 +75,11 @@ export interface SyncRecord {
    * for single-shot uploads and over-cap files.
    */
   baseChunkHashes?: string[];
+  /**
+   * BK-6: ciphertext SHA-256 hex hashes matching `baseChunkHashes` (1:1 for
+   * v4 chunked uploads), enabling server-side chunk reuse on delta re-uploads.
+   */
+  baseCipherHashes?: string[];
   /** Staged chunked upload in progress (enables resume across interrupted syncs). */
   pendingUpload?: { uploadId: string; manifest: string };
 }

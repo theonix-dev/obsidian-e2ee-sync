@@ -253,6 +253,8 @@ interface UploadResult {
   entry: RemoteFileInfo;
   /** Hex SHA-256 of every plaintext chunk; null for single-shot uploads. */
   chunkHashes: string[] | null;
+  /** BK-6: hex SHA-256 of every ciphertext data chunk (1:1 with chunkHashes). */
+  cipherHashes?: string[] | null;
 }
 
 export interface ConflictInfo {
@@ -1132,7 +1134,7 @@ export class SyncEngine {
     // After a successful push local == remote, so the pushed content is the
     // next merge base (IMP-1; only stored when the toggle is on).
     this.setMergeBase(op.path, journalEntry, plaintext);
-    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes, uploaded.cipherHashes ?? null);
     this.putRecord(op.path, journalEntry);
     this.markJournalDirty();
     summary.pushed++;
@@ -1169,17 +1171,19 @@ export class SyncEngine {
     // (SHA-256 over the plaintext chunk hashes). Fixed 8 MiB cuts remain as
     // the fallback when CDC would exceed the server's chunk-count cap.
     let slices = cdcChunkSlices(bytes);
-    if (slices.length > MAX_STAGING_CHUNKS) {
+    if (slices.length + 1 > MAX_STAGING_CHUNKS) {
       slices = [];
       for (let o = 0; o < bytes.length; o += CHUNK_PLAINTEXT_BYTES) {
         slices.push([o, Math.min(o + CHUNK_PLAINTEXT_BYTES, bytes.length)]);
       }
     }
     const chunkHashes: string[] = new Array(slices.length);
+    const chunkHashBytes: Uint8Array[] = new Array(slices.length);
     let manifestInput = new Uint8Array(slices.length * 32);
     for (let i = 0; i < slices.length; i++) {
       const [o, end] = slices[i];
       const h = await sha256Bytes(bytes.subarray(o, end));
+      chunkHashBytes[i] = h;
       chunkHashes[i] = toHex(h);
       manifestInput.set(h, i * 32);
     }
@@ -1187,15 +1191,34 @@ export class SyncEngine {
     const manifestHex = toHex(fileManifest);
     manifestInput = new Uint8Array(0); // release the intermediate buffer
 
+    // BK-6: use v4 (manifest part 0 + content-addressed data chunks 1..N) so
+    // unchanged chunks can be reused verbatim on the server.
+    const existingRecord = this.recordFor(path);
+    const totalParts = slices.length + 1;
+    const reuseMap: Record<string, string> = {};
+    if (
+      existingRecord?.baseChunkHashes &&
+      existingRecord?.baseCipherHashes &&
+      existingRecord.baseChunkHashes.length === existingRecord.baseCipherHashes.length
+    ) {
+      const prevByPlain = new Map<string, string>();
+      for (let j = 0; j < existingRecord.baseChunkHashes.length; j++) {
+        prevByPlain.set(existingRecord.baseChunkHashes[j], existingRecord.baseCipherHashes[j]);
+      }
+      for (let i = 0; i < chunkHashes.length; i++) {
+        const cHash = prevByPlain.get(chunkHashes[i]);
+        if (cHash) reuseMap[String(i + 1)] = cHash;
+      }
+    }
+
     // Resume an interrupted chunked upload if the manifest matches and the
     // server still holds the staging directory; otherwise open a new upload.
-    const existingRecord = this.recordFor(path);
     let uploadId: string | null = null;
     let accepted = new Set<number>();
     if (existingRecord?.pendingUpload?.manifest === manifestHex) {
       try {
         const status = await setup.api.uploadStatus(existingRecord.pendingUpload.uploadId);
-        if (status.chunkCount === slices.length) {
+        if (status.chunkCount === totalParts) {
           uploadId = existingRecord.pendingUpload.uploadId;
           accepted = new Set(status.accepted);
         }
@@ -1204,17 +1227,21 @@ export class SyncEngine {
       }
     }
 
+    const reusedSet = new Set<number>();
     if (!uploadId) {
       const begun = await setup.api.beginUpload({
         path,
         // Declared assembled-size bound: plaintext + per-chunk header/tag
-        // overhead. The server rejects assemblies that would exceed it (or its
-        // own MAX_FILE_BYTES, whichever is smaller).
-        totalBytes: plaintext.byteLength + slices.length * 128,
-        chunkCount: slices.length,
+        // overhead + v4 manifest packet overhead.
+        totalBytes: plaintext.byteLength + totalParts * 128 + chunkHashBytes.length * 32 + 256,
+        chunkCount: totalParts,
         fileManifest: manifestHex,
+        ...(Object.keys(reuseMap).length > 0 ? { reuse: reuseMap } : {}),
       });
       uploadId = begun.uploadId;
+      for (const idx of begun.reused ?? []) {
+        reusedSet.add(idx);
+      }
       if (existingRecord) {
         existingRecord.pendingUpload = { uploadId, manifest: manifestHex };
         this.putRecord(path, existingRecord);
@@ -1223,25 +1250,47 @@ export class SyncEngine {
       }
     }
 
-    let completedChunks = accepted.size;
+    const cipherHashes: string[] = new Array(slices.length);
+    let completedChunks = 0;
+    for (let i = 0; i < slices.length; i++) {
+      const partIdx = i + 1;
+      if (reusedSet.has(partIdx)) {
+        cipherHashes[i] = reuseMap[String(partIdx)];
+        completedChunks++;
+      } else if (accepted.has(partIdx)) {
+        completedChunks++;
+      }
+    }
     if (completedChunks > 0) {
       this.emitProgress({ index: completedChunks, count: slices.length });
     }
-    const pendingIndices: number[] = [];
+
+    const pendingParts: number[] = [];
+    if (!accepted.has(0)) pendingParts.push(0);
     for (let i = 0; i < slices.length; i++) {
-      if (!accepted.has(i)) pendingIndices.push(i);
+      const partIdx = i + 1;
+      if (!accepted.has(partIdx) && !reusedSet.has(partIdx)) {
+        pendingParts.push(partIdx);
+      }
     }
 
     const activeUploadId = uploadId;
-    await this.runPool(pendingIndices, CHUNK_UPLOAD_CONCURRENCY, async (i) => {
+    await this.runPool(pendingParts, CHUNK_UPLOAD_CONCURRENCY, async (partIdx) => {
+      if (partIdx === 0) {
+        const manifestPacket = await setup.crypto.encryptManifestV4(
+          chunkHashBytes, setup.salt, path, version, fileManifest,
+        );
+        await this.putChunkWithRetry(setup, activeUploadId, 0, manifestPacket);
+        return;
+      }
+      const i = partIdx - 1;
       const [o, end] = slices[i];
-      // slice().buffer copies the view into an exact-size standalone buffer,
-      // giving the plaintext chunk the same isolation Web Crypto expects.
       const chunkPlain = bytes.slice(o, end);
-      const packet = await setup.crypto.encryptChunk(
-        chunkPlain.buffer as ArrayBuffer, setup.salt, path, version, i, fileManifest,
+      const packet = await setup.crypto.encryptChunkV4(
+        chunkPlain.buffer as ArrayBuffer, setup.salt, path, chunkHashBytes[i],
       );
-      await this.putChunkWithRetry(setup, activeUploadId, i, packet);
+      cipherHashes[i] = await sha256Hex(new Uint8Array(packet));
+      await this.putChunkWithRetry(setup, activeUploadId, partIdx, packet);
       completedChunks++;
       this.emitProgress({ index: completedChunks, count: slices.length });
     });
@@ -1254,7 +1303,11 @@ export class SyncEngine {
     if (existingRecord?.pendingUpload) {
       delete existingRecord.pendingUpload;
     }
-    return { entry, chunkHashes };
+    return {
+      entry,
+      chunkHashes,
+      cipherHashes: cipherHashes.every((h) => typeof h === 'string' && h.length === 64) ? cipherHashes : null,
+    };
   }
 
   /** PUT one chunk with bounded retries (network errors) and status-based resume. */
@@ -1431,11 +1484,21 @@ export class SyncEngine {
    * IMP-7: store (or drop) the plaintext chunk hashes of the last upload —
    * the delta-planning baseline. Capped to bound data.json growth.
    */
-  private setBaseChunkHashes(entry: SyncRecord, chunkHashes: string[] | null): void {
+  private setBaseChunkHashes(
+    entry: SyncRecord,
+    chunkHashes: string[] | null,
+    cipherHashes: string[] | null = null,
+  ): void {
     if (chunkHashes && chunkHashes.length > 0 && chunkHashes.length <= MAX_BASE_CHUNK_HASHES) {
       entry.baseChunkHashes = chunkHashes;
+      if (cipherHashes && cipherHashes.length === chunkHashes.length) {
+        entry.baseCipherHashes = cipherHashes;
+      } else {
+        delete entry.baseCipherHashes;
+      }
     } else {
       delete entry.baseChunkHashes;
+      delete entry.baseCipherHashes;
     }
   }
 
@@ -1518,7 +1581,7 @@ export class SyncEngine {
       remoteVersion: version,
     };
     this.setMergeBase(op.path, journalEntry, mergedBuffer);
-    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(journalEntry, uploaded.chunkHashes, uploaded.cipherHashes ?? null);
     this.putRecord(op.path, journalEntry);
     this.markJournalDirty();
 
@@ -1605,7 +1668,7 @@ export class SyncEngine {
       remoteVersion: version,
     };
     this.setMergeBase(op.path, entry, plaintext);
-    this.setBaseChunkHashes(entry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(entry, uploaded.chunkHashes, uploaded.cipherHashes ?? null);
     this.putRecord(op.path, entry);
     this.markJournalDirty();
     summary.pushed++;
@@ -1688,7 +1751,7 @@ export class SyncEngine {
     // A fresh conflict copy has no common ancestor yet — no merge base and
     // no delta baseline.
     this.setMergeBase(conflictPath, conflictEntry, null);
-    this.setBaseChunkHashes(conflictEntry, uploaded.chunkHashes);
+    this.setBaseChunkHashes(conflictEntry, uploaded.chunkHashes, uploaded.cipherHashes ?? null);
     this.putRecord(conflictPath, conflictEntry);
     this.markJournalDirty();
 
@@ -1957,7 +2020,7 @@ export class SyncEngine {
             remoteVersion: version,
           };
           this.setMergeBase(path, repairEntry, plaintext);
-          this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes);
+          this.setBaseChunkHashes(repairEntry, uploaded.chunkHashes, uploaded.cipherHashes ?? null);
           this.putRecord(path, repairEntry);
           this.markJournalDirty();
           repaired.push(path);
@@ -2081,7 +2144,7 @@ export class SyncEngine {
           remoteVersion: version,
         };
         this.setMergeBase(path, rotationEntry, plaintext);
-        this.setBaseChunkHashes(rotationEntry, uploaded.chunkHashes);
+        this.setBaseChunkHashes(rotationEntry, uploaded.chunkHashes, uploaded.cipherHashes ?? null);
         this.putRecord(path, rotationEntry);
         this.markJournalDirty();
         done++;
