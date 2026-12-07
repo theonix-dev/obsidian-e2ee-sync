@@ -308,7 +308,7 @@ async function run() {
       },
       setStatus: (status, message) => statuses.push({ status, message }),
       notify: (message) => notices.push(message),
-      confirmMassDeletion: async () => true,
+      confirmMassDeletion: opts.confirmMassDeletion ?? (async () => true),
       createApi: () => server, // shared fake server = the network
       resolveConflict: opts.resolveConflict,
       setProgress: opts.setProgress,
@@ -890,6 +890,136 @@ async function run() {
     await sync(a2, 'warm restart sync');
     equal(server.getIndexCalls, 0, 'warm restart skips full /api/index');
     equal(server.getChangesCalls, 1, 'warm restart uses /api/changes(savedCursor)');
+  }
+
+  console.log('[19] move/rename safety, order, atomicity, case-only rename, and mass-move context');
+  {
+    const server = new FakeServer(cryptoMod);
+    const a = makeDevice('A', new FakeVault(), server);
+    const b = makeDevice('B', new FakeVault(), server);
+
+    await a.vault.createBinary('inbox/note.md', utf8('# Move me\n'));
+    await sync(a, 'initial push');
+    await sync(b, 'B initial pull');
+
+    // (a) Verify upload runs BEFORE delete-remote, and summary reports moved: 1.
+    const opsLog = [];
+    const origUpload = server.upload.bind(server);
+    const origDelete = server.deleteFile.bind(server);
+    server.upload = async (p, ...rest) => {
+      opsLog.push(`upload:${p}`);
+      return origUpload(p, ...rest);
+    };
+    server.deleteFile = async (p) => {
+      opsLog.push(`delete:${p}`);
+      return origDelete(p);
+    };
+
+    const f1 = a.vault.getAbstractFileByPath('inbox/note.md');
+    await a.vault.rename(f1, 'archive/note.md');
+    a.engine.onLocalRenamed('inbox/note.md', 'archive/note.md');
+    const moveSummary = await sync(a, 'A moves note');
+    deepEqual(opsLog, ['upload:archive/note.md', 'delete:inbox/note.md'],
+      'upload of destination happens before delete-remote of source');
+    equal(moveSummary.moved, 1, 'paired rename counts as moved: 1');
+    equal(moveSummary.pushed, 0, 'paired rename does not inflate pushed');
+    equal(moveSummary.deletedRemote, 0, 'paired rename does not count as deletion');
+
+    await sync(b, 'B syncs move');
+    equal(b.vault.getAbstractFileByPath('inbox/note.md'), null, 'B trashed old path');
+    equal(new TextDecoder().decode(await b.vault.readBinary(b.vault.getAbstractFileByPath('archive/note.md'))),
+      '# Move me\n', 'B pulled moved note');
+
+    // (b) Atomicity guard: if destination upload fails, old path MUST stay live on server.
+    const f2 = a.vault.getAbstractFileByPath('archive/note.md');
+    await a.vault.rename(f2, 'done/note.md');
+    a.engine.onLocalRenamed('archive/note.md', 'done/note.md');
+    let failNextUpload = true;
+    server.upload = async (p, ...rest) => {
+      if (failNextUpload && p === 'done/note.md') {
+        failNextUpload = false;
+        throw new engine.ApiError('Simulated network drop', 503, true);
+      }
+      return origUpload(p, ...rest);
+    };
+    const failedMove = await sync(a, 'A move with failed upload');
+    equal(failedMove.failures.length, 1, 'failed upload is recorded');
+    equal(server.files.get('archive/note.md')?.entry.deleted, false,
+      'old path remains live on server when new path upload fails');
+    ok(!server.files.has('done/note.md'), 'new path not yet on server');
+
+    // Retry succeeds and completes the move.
+    const retriedMove = await sync(a, 'A retries move');
+    equal(retriedMove.failures.length, 0, 'retry succeeds');
+    equal(retriedMove.moved, 1, 'retry completes paired move');
+    equal(server.files.get('archive/note.md')?.entry.deleted, true, 'old path tombstoned after retry');
+    equal(server.files.get('done/note.md')?.entry.deleted, false, 'new path live after retry');
+
+    // (c) Chained renames (A -> B -> C) and round-trip (C -> D -> C).
+    const f3 = a.vault.getAbstractFileByPath('done/note.md');
+    await a.vault.rename(f3, 'temp/note.md');
+    a.engine.onLocalRenamed('done/note.md', 'temp/note.md');
+    const f4 = a.vault.getAbstractFileByPath('temp/note.md');
+    await a.vault.rename(f4, 'final/note.md');
+    a.engine.onLocalRenamed('temp/note.md', 'final/note.md');
+    const chained = await sync(a, 'A chained rename');
+    equal(chained.moved, 1, 'chained rename A->B->C counts as 1 move');
+    equal(server.files.get('done/note.md')?.entry.deleted, true, 'original path tombstoned');
+    equal(server.files.get('final/note.md')?.entry.deleted, false, 'final path live');
+
+    // Round-trip C -> D -> C cancels out.
+    const f5 = a.vault.getAbstractFileByPath('final/note.md');
+    await a.vault.rename(f5, 'bounce/note.md');
+    a.engine.onLocalRenamed('final/note.md', 'bounce/note.md');
+    const f6 = a.vault.getAbstractFileByPath('bounce/note.md');
+    await a.vault.rename(f6, 'final/note.md');
+    a.engine.onLocalRenamed('bounce/note.md', 'final/note.md');
+    const roundTrip = await sync(a, 'A round-trip rename');
+    equal(roundTrip.moved, 0, 'round-trip rename cancels out');
+    equal(roundTrip.deletedRemote, 0, 'round-trip rename does not delete');
+
+    // (d) Case-only rename across devices: Note.md -> note.md without false case collision.
+    await a.vault.createBinary('CaseTest.md', utf8('# Case\n'));
+    await sync(a, 'push CaseTest.md');
+    await sync(b, 'B pulls CaseTest.md');
+    const fc = a.vault.getAbstractFileByPath('CaseTest.md');
+    await a.vault.rename(fc, 'casetest.md');
+    a.engine.onLocalRenamed('CaseTest.md', 'casetest.md');
+    await sync(a, 'A case-renames CaseTest.md -> casetest.md');
+    const bCaseSync = await sync(b, 'B syncs case-only rename');
+    equal(bCaseSync.conflicts, 0, 'case-only rename does not trigger false _remote-case_ collision');
+    equal(b.vault.getAbstractFileByPath('CaseTest.md'), null, 'old casing trashed on B');
+    equal(new TextDecoder().decode(await b.vault.readBinary(b.vault.getAbstractFileByPath('casetest.md'))),
+      '# Case\n', 'new casing pulled on B');
+
+    // (e) Mass move passes pullCount to confirmMassDeletion on B.
+    for (let i = 0; i < 6; i++) {
+      await a.vault.createBinary(`bulk/f${i}.md`, utf8(`# ${i}\n`));
+    }
+    await sync(a, 'A pushes bulk');
+    await sync(b, 'B pulls bulk');
+    for (let i = 0; i < 6; i++) {
+      const bf = a.vault.getAbstractFileByPath(`bulk/f${i}.md`);
+      await a.vault.rename(bf, `moved-bulk/f${i}.md`);
+      a.engine.onLocalRenamed(`bulk/f${i}.md`, `moved-bulk/f${i}.md`);
+    }
+    const bulkMove = await sync(a, 'A bulk moves');
+    equal(bulkMove.moved, 6, 'bulk move reports 6 moved');
+
+    let observedDeleted = 0;
+    let observedPulls = 0;
+    const bConfirmVault = b.vault;
+    const bConfirm = makeDevice('B-confirm', bConfirmVault, server, {
+      journal: b.journal,
+      confirmMassDeletion: async (deletedCount, _localCount, pullCount) => {
+        observedDeleted = deletedCount;
+        observedPulls = pullCount ?? 0;
+        return true;
+      },
+    });
+    await sync(bConfirm, 'B confirms mass move');
+    equal(observedDeleted, 6, 'confirmMassDeletion sees 6 deletions');
+    equal(observedPulls, 6, 'confirmMassDeletion sees 6 matching pulls');
   }
 
   finish('engine.spec');

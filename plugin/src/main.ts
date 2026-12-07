@@ -472,16 +472,21 @@ export default class E2eeSyncPlugin extends Plugin {
       persist: () => this.saveData(this.buildPersistedData()),
       setStatus: (status, message) => this.updateStatus(status, message),
       notify: (message, timeout) => new Notice(message, timeout ?? 6000),
-      confirmMassDeletion: (deletedCount, localCount) =>
-        confirmDialog(
+      confirmMassDeletion: (deletedCount, localCount, pullCount) => {
+        const moveHint =
+          pullCount && pullCount > 0
+            ? ` (along with ${pullCount} file(s) to download — this often happens when a folder was moved or renamed on another device)`
+            : '';
+        return confirmDialog(
           this.app,
           'E2EE Sync: mass deletion detected',
-          `The server reports ${deletedCount} of your ${localCount} files as deleted. ` +
-            'This can mean another device cleaned the vault — or that the server (or API token) was ' +
+          `The server reports ${deletedCount} of your ${localCount} files as deleted${moveHint}. ` +
+            'This can mean another device cleaned or reorganized the vault — or that the server (or API token) was ' +
             'compromised. "Keep my local files" cancels these deletions; the kept files are re-uploaded ' +
             'on the next sync, so nothing is lost either way.',
           'Delete as instructed',
-        ),
+        );
+      },
       promptPassword: (reason) => this.promptForChangedPassword(reason),
       onPasswordRecovered: async (password) => {
         if (this.settings.rememberEncryptionPassword) {
@@ -776,6 +781,7 @@ export default class E2eeSyncPlugin extends Plugin {
     const parts: string[] = [];
     if (summary.pushed > 0) parts.push(`${summary.pushed} uploaded`);
     if (summary.pulled > 0) parts.push(`${summary.pulled} downloaded`);
+    if (summary.moved > 0) parts.push(`${summary.moved} moved`);
     const deleted = summary.deletedLocal + summary.deletedRemote;
     if (deleted > 0) parts.push(`${deleted} deleted`);
     if (summary.merged > 0) parts.push(`${summary.merged} auto-merged`);

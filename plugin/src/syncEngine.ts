@@ -140,6 +140,7 @@ const CONFLICT_PROMPT_LIMIT = 5;
 export interface SyncSummary {
   pushed: number;
   pulled: number;
+  moved: number;
   conflicts: number;
   /** IMP-1: conflicts resolved by the opt-in Markdown three-way merge. */
   merged: number;
@@ -211,7 +212,7 @@ export interface EngineContext {
   setStatus: (status: SyncStatus, message?: string) => void;
   notify: (message: string, timeout?: number) => void;
   /** Return false to veto a batch of remote-reported deletions (mass-wipe guard). */
-  confirmMassDeletion?(deletedCount: number, localCount: number): Promise<boolean>;
+  confirmMassDeletion?(deletedCount: number, localCount: number, pullCount?: number): Promise<boolean>;
   /**
    * The server presented verifiers belonging to a key this device does not
    * know — the E2EE password was changed on another device (or is wrong).
@@ -280,6 +281,12 @@ export class SyncEngine {
   private progressState: { done: number; total: number; phase: string; path: string } | null = null;
   /** IMP-5: compiled ignore matcher, cached by (settings + .syncignore) text. */
   private ignoreCache: { signature: string; matcher: IgnoreMatcher } | null = null;
+  /**
+   * Tracks in-session local moves/renames as canonical `newPath -> oldPath`
+   * so executePlan uploads the destination before deleting the old server path
+   * and reports paired renames as moves rather than deletions.
+   */
+  private pendingRenames = new Map<string, string>();
 
   /** Read the vault-root `.syncignore` (device-local policy; never synced). */
   private async readSyncIgnoreFile(): Promise<string> {
@@ -457,17 +464,26 @@ export class SyncEngine {
   }
 
   onLocalDeleted(path: string): void {
+    this.pendingRenames.delete(canonicalPath(path));
     this.onLocalTouched(path);
   }
 
   /**
-   * A rename is equivalent to deleting oldPath and creating newPath. The plan
-   * logic handles both halves naturally, so we just schedule a sync run.
+   * A rename is equivalent to deleting oldPath and creating newPath on the
+   * wire, but we record the pairing so executePlan uploads newPath before
+   * deleting oldPath and skips the remote delete if the upload fails.
    */
-  onLocalRenamed(oldPath: string, newPath: string): void {
+  onLocalRenamed(rawOldPath: string, rawNewPath: string): void {
+    const oldPath = canonicalPath(rawOldPath);
+    const newPath = canonicalPath(rawNewPath);
     const ignores = this.ignoreMatcherSync();
-    const oldSyncable = isSyncablePath(canonicalPath(oldPath), this.configDir, ignores);
-    const newSyncable = isSyncablePath(canonicalPath(newPath), this.configDir, ignores);
+    const oldSyncable = isSyncablePath(oldPath, this.configDir, ignores);
+    const newSyncable = isSyncablePath(newPath, this.configDir, ignores);
+    const rootOld = this.pendingRenames.get(oldPath) ?? oldPath;
+    this.pendingRenames.delete(oldPath);
+    if (oldSyncable && newSyncable && rootOld !== newPath) {
+      this.pendingRenames.set(newPath, rootOld);
+    }
     if (oldSyncable) this.onLocalTouched(oldPath);
     if (newSyncable) this.onLocalTouched(newPath);
   }
@@ -569,7 +585,7 @@ export class SyncEngine {
             if (indexResult.notModified) {
               this.ctx.setStatus('synced');
               return {
-                pushed: 0, pulled: 0, conflicts: 0, merged: 0, skipped: 0,
+                pushed: 0, pulled: 0, moved: 0, conflicts: 0, merged: 0, skipped: 0,
                 deletedLocal: 0, deletedRemote: 0, failures: [],
               };
             }
@@ -584,7 +600,7 @@ export class SyncEngine {
         if (indexResult.notModified) {
           this.ctx.setStatus('synced');
           return {
-            pushed: 0, pulled: 0, conflicts: 0, merged: 0, skipped: 0,
+            pushed: 0, pulled: 0, moved: 0, conflicts: 0, merged: 0, skipped: 0,
             deletedLocal: 0, deletedRemote: 0, failures: [],
           };
         }
@@ -647,11 +663,12 @@ export class SyncEngine {
       // Mass-wipe guard: a compromised server (or stolen token) can forge
       // tombstones. Unusual volumes of remote deletions require consent.
       const deletes = plan.filter((op) => op.action === 'delete-local');
+      const pullsCount = plan.filter((op) => op.action === 'pull').length;
       if (
         deletes.length > 0 &&
         deletes.length >= this.massDeleteThreshold(locals.size) &&
         this.ctx.confirmMassDeletion &&
-        !(await this.ctx.confirmMassDeletion(deletes.length, locals.size))
+        !(await this.ctx.confirmMassDeletion(deletes.length, locals.size, pullsCount))
       ) {
         for (const op of deletes) op.action = 'forget'; // keep local files; they re-upload next cycle
         this.ctx.notify(
@@ -671,6 +688,7 @@ export class SyncEngine {
         const parts = [
           `${summary.pushed} pushed`,
           `${summary.pulled} pulled`,
+          ...(summary.moved > 0 ? [`${summary.moved} moved`] : []),
           `${summary.conflicts} conflicts`,
           ...(summary.skipped > 0 ? [`${summary.skipped} skipped`] : []),
           `${summary.deletedLocal + summary.deletedRemote} deletions`,
@@ -790,6 +808,7 @@ export class SyncEngine {
     const summary: SyncSummary = {
       pushed: 0,
       pulled: 0,
+      moved: 0,
       conflicts: 0,
       merged: 0,
       skipped: 0,
@@ -798,6 +817,51 @@ export class SyncEngine {
       failures: [],
     };
 
+    // Pair oldPath -> newPath for moved/renamed files so we upload the
+    // destination before deleting the source on the server and report moves
+    // accurately instead of counting them as deletions.
+    const pushTargets = new Map<string, PlannedOp>();
+    const deleteSources = new Map<string, PlannedOp>();
+    for (const op of plan) {
+      if (op.action === 'push') pushTargets.set(op.path, op);
+      else if (op.action === 'delete-remote') deleteSources.set(op.path, op);
+    }
+    const moveSourceToTarget = new Map<string, string>();
+    const usedTargets = new Set<string>();
+    for (const [newPath, oldPath] of this.pendingRenames) {
+      if (pushTargets.has(newPath) && deleteSources.has(oldPath) && !moveSourceToTarget.has(oldPath)) {
+        moveSourceToTarget.set(oldPath, newPath);
+        usedTargets.add(newPath);
+      }
+    }
+    // Offline-move heuristic: OS move/rename preserves stat.mtime. Pair 1-to-1
+    // when both paths have a unique matching mtime.
+    const journal = this.ctx.getJournal();
+    const pushesByMtime = new Map<number, string[]>();
+    for (const [newPath, op] of pushTargets) {
+      if (op.config || usedTargets.has(newPath)) continue;
+      const mtime = op.local?.stat.mtime;
+      if (mtime && mtime > 0) {
+        const list = pushesByMtime.get(mtime) ?? [];
+        list.push(newPath);
+        pushesByMtime.set(mtime, list);
+      }
+    }
+    for (const [oldPath, delOp] of deleteSources) {
+      if (delOp.config || moveSourceToTarget.has(oldPath)) continue;
+      const oldMtime = journal[oldPath]?.localMtime;
+      if (!oldMtime || oldMtime <= 0) continue;
+      const candidates = pushesByMtime.get(oldMtime);
+      if (candidates && candidates.length === 1) {
+        const newPath = candidates[0];
+        if (!usedTargets.has(newPath)) {
+          moveSourceToTarget.set(oldPath, newPath);
+          usedTargets.add(newPath);
+        }
+      }
+    }
+
+    const succeededPushes = new Set<string>();
     let done = 0;
     const total = plan.length;
     const runOp = async (op: PlannedOp): Promise<void> => {
@@ -816,6 +880,7 @@ export class SyncEngine {
             break;
           case 'push':
             await this.doPush(op, setup, summary);
+            succeededPushes.add(op.path);
             break;
           case 'pull':
             await this.doPull(op, setup, summary);
@@ -829,9 +894,23 @@ export class SyncEngine {
           case 'delete-local':
             await this.doDeleteLocal(op, summary);
             break;
-          case 'delete-remote':
-            await this.doDeleteRemote(op, setup, summary);
+          case 'delete-remote': {
+            const moveTarget = moveSourceToTarget.get(op.path);
+            if (moveTarget !== undefined) {
+              if (!succeededPushes.has(moveTarget)) {
+                // Destination upload failed — keep the old server file intact.
+                break;
+              }
+              await this.doDeleteRemote(op, setup, summary);
+              this.pendingRenames.delete(moveTarget);
+              summary.deletedRemote = Math.max(0, summary.deletedRemote - 1);
+              summary.pushed = Math.max(0, summary.pushed - 1);
+              summary.moved++;
+            } else {
+              await this.doDeleteRemote(op, setup, summary);
+            }
             break;
+          }
         }
       } catch (error) {
         summary.failures.push({ path: op.path, error: errorMessage(error) });
@@ -842,21 +921,29 @@ export class SyncEngine {
       }
     };
 
-    // Journal bookkeeping first (no I/O), then parallel lanes. One op per
-    // path guarantees no lane can conflict with another over the same file.
+    // Journal bookkeeping first, then local mutations (case-rename & delete-local
+    // before downloads so case-only renames free the disk path), then uploads
+    // BEFORE remote deletions (so interrupted moves never leave a file deleted),
+    // and finally downloads.
     const forgets: PlannedOp[] = [];
-    const downloads: PlannedOp[] = [];
+    const caseRenames: PlannedOp[] = [];
+    const localDeletes: PlannedOp[] = [];
     const uploads: PlannedOp[] = [];
-    const serialized: PlannedOp[] = [];
+    const remoteDeletes: PlannedOp[] = [];
+    const downloads: PlannedOp[] = [];
     for (const op of plan) {
       if (op.action === 'forget') forgets.push(op);
-      else if (op.action === 'pull') downloads.push(op);
+      else if (op.action === 'case-rename') caseRenames.push(op);
+      else if (op.action === 'delete-local') localDeletes.push(op);
       else if (op.action === 'push' || op.action === 'conflict') uploads.push(op);
-      else serialized.push(op);
+      else if (op.action === 'delete-remote') remoteDeletes.push(op);
+      else downloads.push(op);
     }
     for (const op of forgets) await runOp(op);
-    await this.runPool(serialized, 1, runOp);
+    await this.runPool(caseRenames, 1, runOp);
+    await this.runPool(localDeletes, 1, runOp);
     await this.runPool(uploads, 2, runOp);
+    await this.runPool(remoteDeletes, 1, runOp);
     await this.runPool(downloads, 3, runOp);
     this.progressState = null;
 
@@ -1687,6 +1774,7 @@ export class SyncEngine {
     }
     // The renamed file is untracked; the old key is forgotten so a possible
     // remote entry under it resolves through the normal rules next cycle.
+    this.planLocals?.delete(localPath);
     this.putRecord(op.path, null);
     this.markJournalDirty();
     summary.conflicts++;
@@ -1709,6 +1797,8 @@ export class SyncEngine {
         throw error;
       }
     }
+    this.planLocals?.delete(localPath);
+    this.planLocals?.delete(op.path);
     this.putRecord(op.path, null);
     this.markJournalDirty();
     summary.deletedLocal++;

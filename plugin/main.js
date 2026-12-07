@@ -1714,6 +1714,12 @@ var _SyncEngine = class _SyncEngine {
     this.progressState = null;
     /** IMP-5: compiled ignore matcher, cached by (settings + .syncignore) text. */
     this.ignoreCache = null;
+    /**
+     * Tracks in-session local moves/renames as canonical `newPath -> oldPath`
+     * so executePlan uploads the destination before deleting the old server path
+     * and reports paired renames as moves rather than deletions.
+     */
+    this.pendingRenames = /* @__PURE__ */ new Map();
     /** Canonical paths we are writing ourselves; vault events for them are ignored. */
     this.ignorePaths = /* @__PURE__ */ new Set();
     /** Per-path debounce timers, keyed by canonical path. */
@@ -1865,16 +1871,26 @@ var _SyncEngine = class _SyncEngine {
     this.onLocalTouched(path);
   }
   onLocalDeleted(path) {
+    this.pendingRenames.delete(canonicalPath(path));
     this.onLocalTouched(path);
   }
   /**
-   * A rename is equivalent to deleting oldPath and creating newPath. The plan
-   * logic handles both halves naturally, so we just schedule a sync run.
+   * A rename is equivalent to deleting oldPath and creating newPath on the
+   * wire, but we record the pairing so executePlan uploads newPath before
+   * deleting oldPath and skips the remote delete if the upload fails.
    */
-  onLocalRenamed(oldPath, newPath) {
+  onLocalRenamed(rawOldPath, rawNewPath) {
+    var _a2;
+    const oldPath = canonicalPath(rawOldPath);
+    const newPath = canonicalPath(rawNewPath);
     const ignores = this.ignoreMatcherSync();
-    const oldSyncable = isSyncablePath(canonicalPath(oldPath), this.configDir, ignores);
-    const newSyncable = isSyncablePath(canonicalPath(newPath), this.configDir, ignores);
+    const oldSyncable = isSyncablePath(oldPath, this.configDir, ignores);
+    const newSyncable = isSyncablePath(newPath, this.configDir, ignores);
+    const rootOld = (_a2 = this.pendingRenames.get(oldPath)) != null ? _a2 : oldPath;
+    this.pendingRenames.delete(oldPath);
+    if (oldSyncable && newSyncable && rootOld !== newPath) {
+      this.pendingRenames.set(newPath, rootOld);
+    }
     if (oldSyncable) this.onLocalTouched(oldPath);
     if (newSyncable) this.onLocalTouched(newPath);
   }
@@ -1962,6 +1978,7 @@ var _SyncEngine = class _SyncEngine {
               return {
                 pushed: 0,
                 pulled: 0,
+                moved: 0,
                 conflicts: 0,
                 merged: 0,
                 skipped: 0,
@@ -1983,6 +2000,7 @@ var _SyncEngine = class _SyncEngine {
           return {
             pushed: 0,
             pulled: 0,
+            moved: 0,
             conflicts: 0,
             merged: 0,
             skipped: 0,
@@ -2032,7 +2050,8 @@ var _SyncEngine = class _SyncEngine {
       if (ignoreFlagsChanged) this.markJournalDirty();
       this.planLocals = locals;
       const deletes = plan.filter((op) => op.action === "delete-local");
-      if (deletes.length > 0 && deletes.length >= this.massDeleteThreshold(locals.size) && this.ctx.confirmMassDeletion && !await this.ctx.confirmMassDeletion(deletes.length, locals.size)) {
+      const pullsCount = plan.filter((op) => op.action === "pull").length;
+      if (deletes.length > 0 && deletes.length >= this.massDeleteThreshold(locals.size) && this.ctx.confirmMassDeletion && !await this.ctx.confirmMassDeletion(deletes.length, locals.size, pullsCount)) {
         for (const op of deletes) op.action = "forget";
         this.ctx.notify(
           `E2EE Sync: refused ${deletes.length} remote deletion(s) without confirmation \u2014 the local files were kept and will be re-uploaded. Verify the server before syncing again.`,
@@ -2049,6 +2068,7 @@ var _SyncEngine = class _SyncEngine {
         const parts = [
           `${summary.pushed} pushed`,
           `${summary.pulled} pulled`,
+          ...summary.moved > 0 ? [`${summary.moved} moved`] : [],
           `${summary.conflicts} conflicts`,
           ...summary.skipped > 0 ? [`${summary.skipped} skipped`] : [],
           `${summary.deletedLocal + summary.deletedRemote} deletions`
@@ -2158,9 +2178,11 @@ var _SyncEngine = class _SyncEngine {
    * ≤ CHUNK_PLAINTEXT_BYTES per transfer after PROB-3.
    */
   async executePlan(plan, setup) {
+    var _a2, _b, _c;
     const summary = {
       pushed: 0,
       pulled: 0,
+      moved: 0,
       conflicts: 0,
       merged: 0,
       skipped: 0,
@@ -2168,15 +2190,54 @@ var _SyncEngine = class _SyncEngine {
       deletedRemote: 0,
       failures: []
     };
+    const pushTargets = /* @__PURE__ */ new Map();
+    const deleteSources = /* @__PURE__ */ new Map();
+    for (const op of plan) {
+      if (op.action === "push") pushTargets.set(op.path, op);
+      else if (op.action === "delete-remote") deleteSources.set(op.path, op);
+    }
+    const moveSourceToTarget = /* @__PURE__ */ new Map();
+    const usedTargets = /* @__PURE__ */ new Set();
+    for (const [newPath, oldPath] of this.pendingRenames) {
+      if (pushTargets.has(newPath) && deleteSources.has(oldPath) && !moveSourceToTarget.has(oldPath)) {
+        moveSourceToTarget.set(oldPath, newPath);
+        usedTargets.add(newPath);
+      }
+    }
+    const journal = this.ctx.getJournal();
+    const pushesByMtime = /* @__PURE__ */ new Map();
+    for (const [newPath, op] of pushTargets) {
+      if (op.config || usedTargets.has(newPath)) continue;
+      const mtime = (_a2 = op.local) == null ? void 0 : _a2.stat.mtime;
+      if (mtime && mtime > 0) {
+        const list = (_b = pushesByMtime.get(mtime)) != null ? _b : [];
+        list.push(newPath);
+        pushesByMtime.set(mtime, list);
+      }
+    }
+    for (const [oldPath, delOp] of deleteSources) {
+      if (delOp.config || moveSourceToTarget.has(oldPath)) continue;
+      const oldMtime = (_c = journal[oldPath]) == null ? void 0 : _c.localMtime;
+      if (!oldMtime || oldMtime <= 0) continue;
+      const candidates = pushesByMtime.get(oldMtime);
+      if (candidates && candidates.length === 1) {
+        const newPath = candidates[0];
+        if (!usedTargets.has(newPath)) {
+          moveSourceToTarget.set(oldPath, newPath);
+          usedTargets.add(newPath);
+        }
+      }
+    }
+    const succeededPushes = /* @__PURE__ */ new Set();
     let done = 0;
     const total = plan.length;
     const runOp = async (op) => {
-      var _a2;
+      var _a3;
       this.progressState = {
         done,
         total,
         phase: _SyncEngine.progressPhase(op.action),
-        path: (_a2 = op.localPath) != null ? _a2 : op.path
+        path: (_a3 = op.localPath) != null ? _a3 : op.path
         // config ops display their vault path
       };
       this.emitProgress();
@@ -2188,6 +2249,7 @@ var _SyncEngine = class _SyncEngine {
             break;
           case "push":
             await this.doPush(op, setup, summary);
+            succeededPushes.add(op.path);
             break;
           case "pull":
             await this.doPull(op, setup, summary);
@@ -2201,9 +2263,22 @@ var _SyncEngine = class _SyncEngine {
           case "delete-local":
             await this.doDeleteLocal(op, summary);
             break;
-          case "delete-remote":
-            await this.doDeleteRemote(op, setup, summary);
+          case "delete-remote": {
+            const moveTarget = moveSourceToTarget.get(op.path);
+            if (moveTarget !== void 0) {
+              if (!succeededPushes.has(moveTarget)) {
+                break;
+              }
+              await this.doDeleteRemote(op, setup, summary);
+              this.pendingRenames.delete(moveTarget);
+              summary.deletedRemote = Math.max(0, summary.deletedRemote - 1);
+              summary.pushed = Math.max(0, summary.pushed - 1);
+              summary.moved++;
+            } else {
+              await this.doDeleteRemote(op, setup, summary);
+            }
             break;
+          }
         }
       } catch (error) {
         summary.failures.push({ path: op.path, error: errorMessage(error) });
@@ -2214,18 +2289,24 @@ var _SyncEngine = class _SyncEngine {
       }
     };
     const forgets = [];
-    const downloads = [];
+    const caseRenames = [];
+    const localDeletes = [];
     const uploads = [];
-    const serialized = [];
+    const remoteDeletes = [];
+    const downloads = [];
     for (const op of plan) {
       if (op.action === "forget") forgets.push(op);
-      else if (op.action === "pull") downloads.push(op);
+      else if (op.action === "case-rename") caseRenames.push(op);
+      else if (op.action === "delete-local") localDeletes.push(op);
       else if (op.action === "push" || op.action === "conflict") uploads.push(op);
-      else serialized.push(op);
+      else if (op.action === "delete-remote") remoteDeletes.push(op);
+      else downloads.push(op);
     }
     for (const op of forgets) await runOp(op);
-    await this.runPool(serialized, 1, runOp);
+    await this.runPool(caseRenames, 1, runOp);
+    await this.runPool(localDeletes, 1, runOp);
     await this.runPool(uploads, 2, runOp);
+    await this.runPool(remoteDeletes, 1, runOp);
     await this.runPool(downloads, 3, runOp);
     this.progressState = null;
     if (summary.failures.length > 0 && !this.runInteractive) {
@@ -2889,7 +2970,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
   }
   /** Keep-both for two local files differing only by ASCII case (PROB-4). */
   async doCaseRename(op, summary) {
-    var _a2, _b;
+    var _a2, _b, _c;
     const file = op.local instanceof import_obsidian3.TFile ? op.local : null;
     const target = file != null ? file : this.ctx.app.vault.getAbstractFileByPath((_a2 = op.localPath) != null ? _a2 : op.path);
     if (!(target instanceof import_obsidian3.TFile)) return;
@@ -2904,6 +2985,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
       this.ignorePaths.delete(renamed);
       throw error;
     }
+    (_c = this.planLocals) == null ? void 0 : _c.delete(localPath);
     this.putRecord(op.path, null);
     this.markJournalDirty();
     summary.conflicts++;
@@ -2913,7 +2995,7 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
     );
   }
   async doDeleteLocal(op, summary) {
-    var _a2;
+    var _a2, _b, _c;
     const localPath = (_a2 = op.localPath) != null ? _a2 : op.local ? op.local.path : op.path;
     const file = this.ctx.app.vault.getAbstractFileByPath(localPath);
     if (file instanceof import_obsidian3.TFile) {
@@ -2925,6 +3007,8 @@ Both versions kept \u2014 local copy saved as: ${conflictLocal}`,
         throw error;
       }
     }
+    (_b = this.planLocals) == null ? void 0 : _b.delete(localPath);
+    (_c = this.planLocals) == null ? void 0 : _c.delete(op.path);
     this.putRecord(op.path, null);
     this.markJournalDirty();
     summary.deletedLocal++;
@@ -6587,12 +6671,15 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
       persist: () => this.saveData(this.buildPersistedData()),
       setStatus: (status, message) => this.updateStatus(status, message),
       notify: (message, timeout) => new import_obsidian6.Notice(message, timeout != null ? timeout : 6e3),
-      confirmMassDeletion: (deletedCount, localCount) => confirmDialog(
-        this.app,
-        "E2EE Sync: mass deletion detected",
-        `The server reports ${deletedCount} of your ${localCount} files as deleted. This can mean another device cleaned the vault \u2014 or that the server (or API token) was compromised. "Keep my local files" cancels these deletions; the kept files are re-uploaded on the next sync, so nothing is lost either way.`,
-        "Delete as instructed"
-      ),
+      confirmMassDeletion: (deletedCount, localCount, pullCount) => {
+        const moveHint = pullCount && pullCount > 0 ? ` (along with ${pullCount} file(s) to download \u2014 this often happens when a folder was moved or renamed on another device)` : "";
+        return confirmDialog(
+          this.app,
+          "E2EE Sync: mass deletion detected",
+          `The server reports ${deletedCount} of your ${localCount} files as deleted${moveHint}. This can mean another device cleaned or reorganized the vault \u2014 or that the server (or API token) was compromised. "Keep my local files" cancels these deletions; the kept files are re-uploaded on the next sync, so nothing is lost either way.`,
+          "Delete as instructed"
+        );
+      },
       promptPassword: (reason) => this.promptForChangedPassword(reason),
       onPasswordRecovered: async (password) => {
         if (this.settings.rememberEncryptionPassword) {
@@ -6846,6 +6933,7 @@ var E2eeSyncPlugin = class extends import_obsidian6.Plugin {
     const parts = [];
     if (summary.pushed > 0) parts.push(`${summary.pushed} uploaded`);
     if (summary.pulled > 0) parts.push(`${summary.pulled} downloaded`);
+    if (summary.moved > 0) parts.push(`${summary.moved} moved`);
     const deleted = summary.deletedLocal + summary.deletedRemote;
     if (deleted > 0) parts.push(`${deleted} deleted`);
     if (summary.merged > 0) parts.push(`${summary.merged} auto-merged`);
