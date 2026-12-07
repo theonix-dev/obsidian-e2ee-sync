@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] — 2026-12-07
+
+### Fixed
+
+- **Atomic upload-first file moves & renames.** `SyncEngine` now tracks in-session renames (`pendingRenames` with chained/round-trip handling) and offline `mtime`-matched moves, executes `uploads` before `delete-remote`, and skips deleting the old server path if uploading the destination fails.
+- **Move reporting & mass-move confirmation context.** Paired moves are reported as `moved` in `SyncSummary` and notices instead of `uploaded + deleted`, and `confirmMassDeletion` displays the matching `pullCount` hint when a folder reorganization occurs on another device.
+- **Case-only renames across devices (`Note.md` → `note.md`).** `executePlan` runs `delete-local` before `downloads`, and `doDeleteLocal`/`doCaseRename` remove trashed/renamed paths from `planLocals` so `doPull` does not trigger false `_remote-case_` collisions.
+
 ## [0.4.0] — 2026-12-05
 
 ### Added
